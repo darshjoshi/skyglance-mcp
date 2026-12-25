@@ -31,10 +31,10 @@ wrong location returns a completely different sky, confidently.
 | "Any military aircraft?" | `military_aircraft` |
 | "Any emergencies?" / "anyone squawking 7700?" | `emergencies` |
 | "Any A380s / 747s / An-124s airborne?" | `find_by_type` |
-| "How many BA / Emirates flights are up?" | `fleet_view` |
+| "Which BA / Emirates flights are around here?" | `fleet_view` |
 | "Any 747s above 40,000 ft?" / any filter combination | `search_aircraft` |
-| "How many planes are in the air right now?" | `global_stats` |
-| "Which airports are busiest right now?" | `busiest_airports` |
+| "How many planes are up around here?" | `area_stats` |
+| "Which airports near here are busiest right now?" | `busiest_airports` |
 | "Anything interesting?" / "worth going outside?" | `interesting_nearby` |
 | "Can I see anything tonight?" | `viewing_conditions` |
 | "Are the feeds working?" | `feed_health` |
@@ -91,20 +91,26 @@ the photographer.
 **`airport_activity` is not a departure board.** It observes how aircraft near a field
 are moving and infers departing/arriving from climb rate. It does not know schedules,
 gates, or where a flight is actually bound. Say "climbing out of Newark right now", never
-"the 14:05 to Chicago". In a metro with several airports close together (JFK/LGA/EWR), a
-neighbour's traffic can land in the wrong bucket — mention that if the answer matters.
+"the 14:05 to Chicago". In a metro with several airports close together (JFK/LGA/EWR), aircraft are
+given to the airport they are nearest to or lined up with, and one can still land in the
+wrong bucket — mention that if the answer matters.
 
 **`track_history` covers about a day, not a history.** If someone asks where a plane flew
 last Tuesday, the answer is that the data doesn't go back that far. And a long straight
 line in a path is a gap in volunteer receiver coverage — over oceans especially — not the
 route actually flown. Never describe such a jump as a real leg.
 
-**Global numbers are always an undercount.** `global_stats`, `fleet_view`,
-`search_aircraft` and `busiest_airports` all read one worldwide snapshot of what volunteer
-receivers can hear — around 6,000 aircraft, against real global traffic that is higher.
-Say "the network can see X right now", never "there are X aircraft in the air". A
-long-haul fleet is under-counted while its aircraft are over oceans, and a busy airport
-with no nearby receivers looks quiet.
+**Counts cover one area, never the world.** `area_stats`, `fleet_view` and
+`busiest_airports` see a circle of up to 250 nm (463 km) around a location, and so does
+`search_aircraft` unless its `scope` says worldwide. No free source counts everything.
+Asked how many planes are in the air worldwide, or how big an airline's operation is right
+now, say this can't answer that and offer the area instead. Within the area, say "the
+network can see X around New York right now", never "there are X aircraft": it is an
+undercount, and a busy airport with no nearby receivers looks quiet.
+
+**A used-up allowance is not an empty sky.** adsb.lol allows a limited number of lookups a
+day. When a tool says the allowance is used up, pass on when it resets. What's overhead
+usually keeps working, because a second feed covers it.
 
 **An arrival estimate is arithmetic, not a schedule.** `track_flight` may return
 `arrival_estimate` — distance to destination divided by current ground speed. It ignores

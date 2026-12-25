@@ -48,7 +48,7 @@ The repository root is also a plugin, **SkyGlance Spotter** (`skyglance-spotter`
 
 - **Two tools are left out.** `military_aircraft` and `privacy_blocked_aircraft` aren't included, and `search_aircraft` has no military filter. Those features exist to follow aircraft whose operators or owners would rather not be followed.
 - **History is opt-in.** Sighting history is recorded only after you switch on **Record sighting history** in the plugin's settings.
-- **Settings instead of environment variables.** Home latitude and longitude are optional plugin settings.
+- **Settings instead of environment variables.** Home latitude and longitude, and an adsb.lol key, are optional plugin settings.
 - **History lives in the plugin's data folder.** The history database is kept in a folder Claude Code preserves across plugin updates and deletes when you uninstall. The Python environment `uv` builds on first start sits in the plugin folder and is rebuilt after each update.
 
 ```
@@ -95,7 +95,7 @@ It needs [uv](https://docs.astral.sh/uv/getting-started/installation/). On first
 | **Overhead** | `whats_overhead` · `coming_overhead` · `nearest_aircraft` |
 | **Identify** | `identify_aircraft` · `track_flight` · `track_history` · `airline_info` |
 | **Airports** | `airport_activity` · `busiest_airports` |
-| **Search the world** | `fleet_view` · `search_aircraft` · `global_stats` |
+| **Search an area** | `fleet_view` · `search_aircraft` · `area_stats` |
 | **Spotting** | `military_aircraft` · `emergencies` · `find_by_type` · `interesting_nearby` · `privacy_blocked_aircraft` |
 | **Context** | `viewing_conditions` · `feed_health` |
 | **Your history** | `sighting_history` · `is_this_new` · `my_records` · `spotting_stats` · `poller_status` |
@@ -109,10 +109,10 @@ SkyGlance is a question-answering tool, not a map, so the comparison is about *w
 | Live positions, type, registration, operator, photos | ✅ | Free |
 | Squawk, vertical speed, aircraft age | ✅ | **Silver** |
 | Filters by airline, type, altitude, speed | ✅ | **Silver** |
-| Fleet view — every flight one airline has up | ✅ | **Business** |
+| Fleet view — every flight one airline has up | Within 250 nm of a place | **Business** |
 | Airport activity, busiest airports | ✅ observed | **Business** |
 | Flight path history | ✅ ~24 h | 90 days – 3 years |
-| Global stats | ✅ | — |
+| Traffic totals for an area | ✅ | — |
 | **Schedules, delays, gates, ETAs vs timetable** | ❌ | Free |
 | **Ocean coverage (satellite ADS-B), MLAT, radar** | ❌ | All tiers |
 | Aeronautical charts, oceanic tracks, ATC boundaries | ❌ | **Gold** |
@@ -143,6 +143,7 @@ With `SKYGLANCE_HOME_LAT`/`LON` set, SkyGlance polls your sky once a minute in t
 | `SKYGLANCE_HOME_LAT` / `SKYGLANCE_HOME_LON` | unset | Your location. Enables history recording. |
 | `SKYGLANCE_POLL` | `1` | Background recording. `1`/`true`/`yes`/`on` enable it; anything else disables it. |
 | `SKYGLANCE_POLL_INTERVAL` | `60` | Seconds between polls (minimum 30). |
+| `SKYGLANCE_ADSB_LOL_KEY` | unset | Your own free [adsb.lol](https://www.adsb.lol) API key, to raise its limit of 500 requests a day. Sent only to `api.adsb.lol`. |
 | `SKYGLANCE_HOME_DIR` | `~/.skyglance` | Where the database and lock live. |
 | `SKYGLANCE_EDITION` | unset | `directory` gives the SkyGlance Spotter behaviour described above. The plugin sets it. |
 
@@ -150,7 +151,7 @@ With `SKYGLANCE_HOME_LAT`/`LON` set, SkyGlance polls your sky once a minute in t
 
 ## Where the data comes from
 
-Seven free services, no API keys, $0/month. Full terms in [NOTICE.md](NOTICE.md).
+Free services, no API key required, $0/month. Full terms in [NOTICE.md](NOTICE.md).
 
 | Layer | Services |
 |---|---|
@@ -161,17 +162,19 @@ Seven free services, no API keys, $0/month. Full terms in [NOTICE.md](NOTICE.md)
 
 Both position feeds are queried in parallel and **merged**, not failed over. Measured over Newark on 2026-08-02, when a third feed (airplanes.live) was still in the mix: 52 aircraft from the best single source, **61 from the union — 17% more**. Merging buys coverage as well as redundancy. airplanes.live has since closed its API to anyone who hasn't contacted them first, so SkyGlance no longer queries it.
 
-Each source sits behind a circuit breaker (three strikes, 30-second cooldown). These are volunteers paying for their own bandwidth, with no SLA and no obligation to anyone. If both fail, the last good snapshot is served flagged `stale` rather than an error — a 40-second-old aircraft beats a spinner.
+adsb.lol allows 500 requests a day without a key, and about ten a minute. SkyGlance spends those on your questions: background history recording uses adsb.fi and turns to adsb.lol only when adsb.fi fails, or when your own key has room. Neither feed answers for more than 250 nm at a time, so counts and rankings cover an area, not the world. Finding one aircraft type, callsign or registration still works worldwide.
+
+Each source sits behind a circuit breaker (three strikes, 30-second cooldown). These are volunteers paying for their own bandwidth, with no SLA and no obligation to anyone. If both fail, the last good snapshot of the same place is served for up to five minutes, flagged `stale`, rather than an error — a 40-second-old aircraft beats a spinner.
 
 **Not suitable for anything operational.** Dispatch, safety, ATC-adjacent — buy a commercial feed. The upstream terms say the same.
 
 ## Network access
 
-SkyGlance only makes outbound requests to fetch public aviation data. It sends each service only what the lookup needs: a location **rounded to two decimal places (about 1.1 km)**, or an aircraft identifier, airline code or airport code. It never sends your conversation, files or any account details, and it uses no API keys.
+SkyGlance only makes outbound requests to fetch public aviation data. It sends each service only what the lookup needs: a location **rounded to two decimal places (about 1.1 km)**, or an aircraft identifier, airline code or airport code. It never sends your conversation, files or any account details, and it needs no API key. If you add your own adsb.lol key, it is sent to `api.adsb.lol` and nowhere else.
 
 | Host | Why |
 |------|-----|
-| `api.adsb.lol`, `globe.adsb.lol` (and `adsb.lol`) | Live positions near a location, worldwide lookups by type, callsign or registration, and ~24-hour flight paths |
+| `api.adsb.lol` | Live positions near a location, worldwide lookups by type, callsign or registration, ~24-hour flight paths, and the position of smaller airports |
 | `opendata.adsb.fi` | Live positions near a location, merged with adsb.lol |
 | `api.adsbdb.com` | Aircraft identity and flight routes |
 | `hexdb.io` | Aircraft identity, when adsbdb has no record |
@@ -185,7 +188,7 @@ Each service has its own terms. [NOTICE.md](NOTICE.md) lists them and explains h
 Two development-only files in this repository also make network requests. Neither the server nor the plugin ever runs them:
 
 - `tools/build_airports.py` downloads the public-domain OurAirports CSV from `davidmegginson.github.io` to regenerate `src/skyglance/airport_data.py`, and a maintainer runs it by hand.
-- `.github/workflows/publish.yml` runs on GitHub Actions when a release is published. It downloads a pinned, checksum-verified `mcp-publisher` from the Model Context Protocol registry's GitHub releases, then publishes to PyPI and the MCP registry. It authenticates with the short-lived OIDC token GitHub Actions issues to that workflow. SkyGlance and its plugins never read, store or send any credential.
+- `.github/workflows/publish.yml` runs on GitHub Actions when a release is published. It downloads a pinned, checksum-verified `mcp-publisher` from the Model Context Protocol registry's GitHub releases, then publishes to PyPI and the MCP registry. It authenticates with the short-lived OIDC token GitHub Actions issues to that workflow. SkyGlance and its plugins never read, store or send any credential, except an adsb.lol key you choose to give them.
 
 ## Privacy Policy
 

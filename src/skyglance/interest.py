@@ -50,7 +50,9 @@ def score(
 ) -> Optional[Interest]:
     """The single most interesting thing about this aircraft, or None if it's routine."""
     candidates: list[Interest] = []
-    alt = altitude_ft if altitude_ft is not None else 0.0
+    # Unknown is not zero: treating it so scored a cruising jet with a missing altitude
+    # as the lowest thing in the sky. The "low" categories need a real number.
+    alt = altitude_ft if altitude_ft is not None else float("inf")
 
     if has_emergency:
         candidates.append(Interest("emergency", 100.0, "squawking emergency"))

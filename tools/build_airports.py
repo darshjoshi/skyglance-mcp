@@ -30,7 +30,7 @@ Regenerate with tools/build_airports.py if the list ever needs refreshing.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 
 class Airport(NamedTuple):
@@ -40,9 +40,10 @@ class Airport(NamedTuple):
     country: str
     lat: float
     lon: float
+    elevation_ft: Optional[int]
 
 
-#: (icao, iata, name, country_iso2, lat, lon)
+#: (icao, iata, name, country_iso2, lat, lon, elevation_ft)
 MAJOR_AIRPORTS: tuple[Airport, ...] = (
 '''
 
@@ -68,10 +69,12 @@ def main() -> int:
     out = io.StringIO()
     out.write(HEADER)
     for r in rows:
+        # Blank for a handful of airports, and None is the honest value for those.
+        elevation = int(r["elevation_ft"]) if r["elevation_ft"] else None
         name = r["name"].replace('"', "").replace("\\", "")[:46]
         out.write(f'    Airport("{r["ident"]}", "{r["iata_code"]}", "{name}", '
                   f'"{r["iso_country"]}", {float(r["latitude_deg"]):.4f}, '
-                  f'{float(r["longitude_deg"]):.4f}),\n')
+                  f'{float(r["longitude_deg"]):.4f}, {elevation}),\n')
     out.write(FOOTER)
 
     TARGET.write_text(out.getvalue())

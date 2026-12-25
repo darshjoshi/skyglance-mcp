@@ -26,22 +26,32 @@ from typing import Any, Optional
 
 import httpx
 
-from .feeds import USER_AGENT
+from .enrich import Unavailable
+from .feeds import MAX_PACE_WAIT_S, USER_AGENT, Quota, get_adsb_lol
 from .geometry import haversine_km
 
 log = logging.getLogger("skyglance.traces")
 
-TRACE_BASE = "https://globe.adsb.lol/data/traces"
+TRACE_BASE = "https://api.adsb.lol/1/trace"
 REQUEST_TIMEOUT_S = 20.0
 
-#: A separate host from api.adsb.lol, serving much larger payloads, so it gets its own
-#: budget rather than sharing the live API's slot.
+#: Much larger payloads than the live API, so they get their own spacing. They still count
+#: against the same daily allowance, which is why TraceClient shares its Quota.
 MIN_INTERVAL_S = 2.0
 MAX_WAIT_S = 6.0
 
-#: A gap longer than this with the aircraft airborne throughout means we lost reception,
-#: not that it landed. Splitting there would invent a landing that never happened.
+#: Silence longer than this is worth explaining: either the aircraft landed unheard or it
+#: flew on outside coverage. See _landed_during_gap.
+MIN_GAP_S = 300
+#: Silence longer than this is reported in the leg's coverage_gaps.
 COVERAGE_GAP_S = 1800
+#: Below this, an aircraft that goes quiet may be on its way to a runway. Generous, because
+#: this is above sea level and some airports are at 8,000 ft and more.
+LANDING_ALTITUDE_FT = 15000
+#: Covering ground at less than this fraction of its flying speed means it stopped.
+STOPPED_FRACTION = 0.5
+#: Flying speed when the trace has none, which is common on the last point before silence.
+ASSUMED_SPEED_KT = 300
 
 #: Points per segment in the output. Enough to see the shape of a route; small enough
 #: that a four-leg day stays readable.
@@ -52,10 +62,9 @@ TAXI_SPEED_KT = 3.0
 
 
 def trace_url(hex_id: str, recent: bool = False) -> str:
-    """adsb.lol shards traces by the last two characters of the hex."""
+    """The documented trace endpoint. The older globe.adsb.lol files now redirect."""
     h = hex_id.lower().lstrip("~")
-    kind = "recent" if recent else "full"
-    return f"{TRACE_BASE}/{h[-2:]}/trace_{kind}_{h}.json"
+    return f"{TRACE_BASE}/{'recent' if recent else 'full'}/{h}"
 
 
 @dataclass
@@ -96,20 +105,47 @@ def _parse_points(payload: dict) -> list[TracePoint]:
     return points
 
 
+def _landed_during_gap(before: TracePoint, after: TracePoint) -> bool:
+    """Whether the aircraft landed while nobody could hear it.
+
+    Judged by ground covered. An airliner that crosses an ocean unheard reappears where its
+    speed says it should; one that landed, sat at a gate and left reappears far short of
+    that. Splitting on silence alone turned every ocean crossing into two flights.
+    """
+    seconds = after.t - before.t
+    if seconds <= MIN_GAP_S:
+        return False
+    if before.on_ground or after.on_ground:
+        return True
+    # A few quiet minutes at altitude is patchy reception or a hold, not a landing.
+    lowest = min((p.alt_ft for p in (before, after) if p.alt_ft is not None), default=None)
+    if seconds <= COVERAGE_GAP_S and (lowest is None or lowest > LANDING_ALTITUDE_FT):
+        return False
+    speeds = [p.ground_speed_kt for p in (before, after) if p.ground_speed_kt]
+    covered_kt = haversine_km(before.lat, before.lon, after.lat, after.lon) / 1.852 / (
+        seconds / 3600)
+    return covered_kt < STOPPED_FRACTION * min(speeds, default=ASSUMED_SPEED_KT)
+
+
+def _coverage_gaps(segment: list[TracePoint]) -> list[dict[str, Any]]:
+    return [{"from_utc": _iso(a.t), "to_utc": _iso(b.t), "minutes": round((b.t - a.t) / 60)}
+            for a, b in zip(segment, segment[1:]) if b.t - a.t > COVERAGE_GAP_S]
+
+
 def _segment(points: list[TracePoint]) -> list[list[TracePoint]]:
     """Split a trace into airborne legs.
 
-    A leg ends when the aircraft is on the ground and stationary, or when reception is
-    lost for longer than COVERAGE_GAP_S.
+    A leg ends when the aircraft is on the ground and stationary, or when it must have
+    landed while out of reception.
     """
     segments: list[list[TracePoint]] = []
     current: list[TracePoint] = []
 
     for i, p in enumerate(points):
         parked = p.on_ground and (p.ground_speed_kt or 0) < TAXI_SPEED_KT
-        gap = i > 0 and (p.t - points[i - 1].t) > COVERAGE_GAP_S
+        landed_unheard = i > 0 and _landed_during_gap(points[i - 1], p)
 
-        if parked or gap:
+        if parked or landed_unheard:
             if current:
                 segments.append(current)
                 current = []
@@ -159,6 +195,7 @@ def summarise(payload: dict, max_segments: int = 6,
             "to": {"lat": round(seg[-1].lat, 4), "lon": round(seg[-1].lon, 4)},
             "max_altitude_ft": round(max(altitudes)) if altitudes else None,
             "ground_track_km": round(_path_km(seg)),
+            "coverage_gaps": _coverage_gaps(seg),
             "still_airborne": (now - seg[-1].t) < 600 and seg is segments[-1],
             "path": [{"lat": round(p.lat, 4), "lon": round(p.lon, 4),
                       "alt_ft": round(p.alt_ft) if p.alt_ft is not None else None,
@@ -187,7 +224,9 @@ def summarise(payload: dict, max_segments: int = 6,
             "Roughly the last 24 hours only — this is not a flight archive. Each leg's "
             "path is downsampled, so it shows the shape of the route, not every point. "
             "Long straight jumps are gaps in volunteer receiver coverage (oceans "
-            "especially), not the actual path flown."),
+            "especially), not the actual path flown; each leg lists its long ones in "
+            "coverage_gaps. A landing nobody heard is inferred from how little ground "
+            "was covered, so a leg can start or end some way from an airport."),
         "attribution": ["adsb.lol (ODbL 1.0)"],
     }
 
@@ -197,13 +236,15 @@ def _iso(epoch: float) -> str:
 
 
 class TraceClient:
-    def __init__(self, client: Optional[httpx.AsyncClient] = None) -> None:
+    def __init__(self, client: Optional[httpx.AsyncClient] = None,
+                 quota: Optional[Quota] = None) -> None:
+        self.quota = quota or Quota()
         self._client = client or httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT_S,
             # Traces are served gzipped and are large; asking for it explicitly took one
             # response from 450 KB to 68 KB on the wire.
             headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip, deflate"},
-            follow_redirects=True)
+            follow_redirects=False)
         self._next_slot = 0.0
         self._lock = asyncio.Lock()
 
@@ -211,21 +252,41 @@ class TraceClient:
         await self._client.aclose()
 
     async def fetch(self, hex_id: str, recent: bool = False) -> Optional[dict]:
+        """The raw trace, None if adsb.lol has none, or raises Unavailable."""
+        await self.quota.sit_out_brief_block()
+        try:
+            return await self._fetch_once(hex_id, recent)
+        except Unavailable:
+            if not 0 < self.quota.blocked_for_s <= MAX_PACE_WAIT_S:
+                raise
+        await self.quota.sit_out_brief_block()
+        return await self._fetch_once(hex_id, recent)
+
+    async def _fetch_once(self, hex_id: str, recent: bool) -> Optional[dict]:
+        if self.quota.blocked_for_s:
+            raise Unavailable(self.quota.message())
         async with self._lock:
             now = time.monotonic()
             slot = max(self._next_slot, now)
             wait = slot - now
             if wait > MAX_WAIT_S:
-                return None
+                raise Unavailable("too many flight path lookups queued; try again shortly")
             self._next_slot = slot + MIN_INTERVAL_S
         if wait > 0:
             await asyncio.sleep(wait)
 
         try:
-            response = await self._client.get(trace_url(hex_id, recent))
-            if response.status_code != 200:
+            response = await get_adsb_lol(self._client, trace_url(hex_id, recent))
+            self.quota.observe(response.status_code, response.headers)
+            if response.status_code == 404:
                 return None
+            if response.status_code == 429:
+                raise Unavailable(self.quota.message())
+            if response.status_code != 200:
+                raise Unavailable(f"adsb.lol trace query failed: HTTP {response.status_code}")
             return response.json()
+        except Unavailable:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.debug("trace fetch failed for %s: %s", hex_id, exc)
-            return None
+            raise Unavailable(f"adsb.lol trace query failed: {type(exc).__name__}") from exc

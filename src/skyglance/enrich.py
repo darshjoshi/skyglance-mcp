@@ -10,7 +10,9 @@ Ported from app/Sources/OverheadKit/Enrichment.swift. Two rules carried across:
 
 1. **Cache misses too.** Hex -> aircraft type never changes, so it's one lookup per
    aircraft for all time. Caching negative results matters just as much, or unknown
-   aircraft get re-looked-up on every single frame.
+   aircraft get re-looked-up on every single frame. But only a miss the service
+   *answered*: an outage is not an answer, and caching one hid aircraft for good. Misses
+   are retried after store.MISS_LIFETIME_S.
 2. **Validate every identifier before it enters a URL path.** These values arrive as
    unvalidated JSON from a third-party feed.
 """
@@ -37,6 +39,10 @@ REQUEST_TIMEOUT_S = 8.0
 #: these are unrelated services that must not queue behind one another.
 MIN_HOST_INTERVAL_S = 0.5
 MAX_HOST_WAIT_S = 3.0
+
+
+class Unavailable(Exception):
+    """The service could not be asked. Never the same thing as "it has no record"."""
 
 
 def is_well_formed(value: str, extra: str = "") -> bool:
@@ -128,23 +134,28 @@ class Enricher:
         await self._client.aclose()
 
     async def _get(self, host_key: str, url: str) -> Optional[dict]:
+        """The decoded answer, None for a definite 404, or raises Unavailable."""
         async with self._lock:
             now = time.monotonic()
             slot = max(self._next_slot.get(host_key, now), now)
             wait = slot - now
             if wait > MAX_HOST_WAIT_S:
-                return None
+                raise Unavailable(f"{host_key}: too many lookups queued")
             self._next_slot[host_key] = slot + MIN_HOST_INTERVAL_S
         if wait > 0:
             await asyncio.sleep(wait)
         try:
             response = await self._client.get(url)
-            if response.status_code != 200:
+            if response.status_code == 404:
                 return None
+            if response.status_code != 200:
+                raise Unavailable(f"{host_key}: HTTP {response.status_code}")
             return response.json()
+        except Unavailable:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.debug("enrichment %s failed: %s", host_key, exc)
-            return None
+            raise Unavailable(f"{host_key}: {exc}") from exc
 
     # ── Aircraft identity ────────────────────────────────────────────────────
 
@@ -157,7 +168,16 @@ class Enricher:
         if cached is not None:
             return AircraftIdentity(**cached) if cached else None
 
-        identity = await self._adsbdb_aircraft(key) or await self._hexdb_aircraft(key)
+        identity, conclusive = None, True
+        for provider in (self._adsbdb_aircraft, self._hexdb_aircraft):
+            try:
+                identity = await provider(key)
+            except Unavailable:
+                conclusive = False
+            if identity:
+                break
+        if identity is None and not conclusive:
+            return None
         # Store the miss too, or unknown aircraft are retried on every frame.
         self._store.put_enrichment("aircraft", key, asdict(identity) if identity else {})
         return identity
@@ -178,7 +198,10 @@ class Enricher:
         if cached is not None:
             return AircraftIdentity(**cached) if cached else None
 
-        identity = await self._adsbdb_aircraft(key)
+        try:
+            identity = await self._adsbdb_aircraft(key)
+        except Unavailable:
+            return None
         self._store.put_enrichment("aircraft_reg", key,
                                    asdict(identity) if identity else {})
         return identity
@@ -226,7 +249,10 @@ class Enricher:
         if cached is not None:
             return _route_from_dict(cached) if cached else None
 
-        data = await self._get("adsbdb", f"https://api.adsbdb.com/v0/callsign/{key}")
+        try:
+            data = await self._get("adsbdb", f"https://api.adsbdb.com/v0/callsign/{key}")
+        except Unavailable:
+            return None
         route: Optional[Route] = None
         try:
             fr = data["response"]["flightroute"]  # type: ignore[index]
@@ -252,8 +278,11 @@ class Enricher:
         if cached is not None:
             return Photo(**cached) if cached else None
 
-        data = await self._get(
-            "planespotters", f"https://api.planespotters.net/pub/photos/reg/{key}")
+        try:
+            data = await self._get(
+                "planespotters", f"https://api.planespotters.net/pub/photos/reg/{key}")
+        except Unavailable:
+            return None
         photo: Optional[Photo] = None
         try:
             first = data["photos"][0]  # type: ignore[index]

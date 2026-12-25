@@ -8,8 +8,9 @@ Two things make a background loop inside an MCP server safe to ship:
 1. **A single-instance lock.** Several Claude sessions means several server processes.
    Without a lock they would all poll, multiplying load on volunteer services that owe
    us nothing. Only one process polls; the others still read the same database.
-2. **A conservative interval.** 60 seconds is one request per source per minute against
-   a published limit of about one per second.
+2. **A conservative interval.** 60 seconds, against adsb.fi's published limit of one
+   request a second. adsb.lol allows only 500 a day without a key, so these polls leave
+   it alone unless adsb.fi fails or the user's own key has room (feeds.Quota).
 
 Honest limitation: a pass is inferred from snapshots taken a minute apart, so a fast
 low pass between two polls is missed entirely. poller_status() reports the interval so
@@ -158,7 +159,8 @@ class Poller:
             self.lock.release()
 
     async def poll_once(self) -> dict:
-        snapshot = await self.feeds.snapshot(self.lat, self.lon, self.radius_nm)
+        snapshot = await self.feeds.snapshot(
+            self.lat, self.lon, self.radius_nm, background=True)
         self.polls += 1
         self.last_poll_at = time.time()
 

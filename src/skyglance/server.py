@@ -20,16 +20,14 @@ from typing import Any, Optional
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-from . import airport_data, airports, traces, weather
-from . import world as world_mod
-from .enrich import Enricher, is_valid_callsign, is_valid_hex, is_valid_registration
-from .feeds import FeedClient, Snapshot
-from .geometry import describe, haversine_km, rank_key
+from . import airports, traces, weather
+from .enrich import Enricher, Unavailable, is_valid_callsign, is_valid_hex, is_valid_registration
+from .feeds import FeedClient, Snapshot, adsb_lol_headers
+from .geometry import compass, describe, haversine_km, rank_key
 from .interest import score as interest_score
 from .poller import DEFAULT_INTERVAL_S, Poller
 from .store import Store
 from .traces import TraceClient
-from .world import WorldView
 
 logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                     format="%(levelname)s %(name)s: %(message)s")
@@ -45,7 +43,9 @@ log = logging.getLogger("skyglance")
 #: docs/OVERHEAD-DETECTION.md in the skyglance-mac repo.
 PREDICTION_HORIZON_S = 90
 
+#: The widest circle either feed will answer.
 MAX_RADIUS_NM = 250
+MAX_RADIUS_KM = MAX_RADIUS_NM * 1.852
 
 #: Set by the Claude directory plugin (skyglance-spotter). That edition leaves out the
 #: features built around following aircraft whose owners or operators would rather not be
@@ -72,6 +72,7 @@ TOOL ROUTING:
 - "any emergencies" -> emergencies
 - "any A380s / 747s up" -> find_by_type
 - "anything interesting" -> interesting_nearby
+- "how busy is the sky here" -> area_stats (up to 250 nm around a place)
 - "can I see anything tonight" -> viewing_conditions
 - "have I seen this plane before" -> sighting_history / is_this_new
 - "what's my closest ever" / records -> my_records
@@ -84,6 +85,8 @@ below 15 = on the horizon and usually behind buildings). look_direction is the c
 point to face. naked_eye_plausible false means it is too far to see regardless.
 
 HONESTY RULES:
+- No tool can count every aircraft in the world. fleet_view, area_stats and
+  busiest_airports see one circle of up to 250 nm; give the area with the number.
 - Never invent a countdown beyond 90 seconds. The tools deliberately withhold one.
 - Coverage is geographic. A near-empty result over rural areas or oceans means no
   volunteer receiver is nearby, NOT that the sky is empty. Say so.
@@ -125,7 +128,6 @@ _feeds: Optional[FeedClient] = None
 _store: Optional[Store] = None
 _enricher: Optional[Enricher] = None
 _tracer: Optional[TraceClient] = None
-_world: Optional[WorldView] = None
 _poller: Optional[Poller] = None
 _poller_started = False
 
@@ -154,15 +156,8 @@ def enricher() -> Enricher:
 def tracer() -> TraceClient:
     global _tracer
     if _tracer is None:
-        _tracer = TraceClient()
+        _tracer = TraceClient(quota=feeds().quota)
     return _tracer
-
-
-def world() -> WorldView:
-    global _world
-    if _world is None:
-        _world = WorldView(feeds())
-    return _world
 
 
 def home() -> Optional[tuple[float, float]]:
@@ -335,6 +330,8 @@ async def whats_overhead(lat: Optional[float] = None, lon: Optional[float] = Non
         feeds().snapshot(obs_lat, obs_lon, radius),
         weather.current(obs_lat, obs_lon),
     )
+    if snap.error:
+        return _unavailable(snap.error)
 
     views = [v for v in (_view(a, obs_lat, obs_lon)
                          for a in snap.aircraft if not a.on_ground) if v]
@@ -376,6 +373,8 @@ async def coming_overhead(lat: Optional[float] = None,
     obs_lat, obs_lon = resolve_location(lat, lon)
     _maybe_start_poller()
     snap = await feeds().snapshot(obs_lat, obs_lon, 60)
+    if snap.error:
+        return _unavailable(snap.error)
 
     imminent, inbound = [], []
     for a in snap.aircraft:
@@ -391,7 +390,7 @@ async def coming_overhead(lat: Optional[float] = None,
             "passing_within_km": round(cpa.ground_km, 1),
             "altitude_at_pass_ft": cpa.altitude_ft,
             "elevation_at_pass_deg": round(cpa.elevation_deg),
-            "pass_direction": v["look_direction"],
+            "pass_direction": compass(cpa.bearing_deg),
         }
         if cpa.seconds_away <= PREDICTION_HORIZON_S:
             entry["seconds_away"] = round(cpa.seconds_away)
@@ -421,6 +420,8 @@ async def nearest_aircraft(lat: Optional[float] = None, lon: Optional[float] = N
     """The closest aircraft right now, by slant range, whether or not they're visible."""
     obs_lat, obs_lon = resolve_location(lat, lon)
     snap = await feeds().snapshot(obs_lat, obs_lon, 60)
+    if snap.error:
+        return _unavailable(snap.error)
     views = [v for v in (_view(a, obs_lat, obs_lon)
                          for a in snap.aircraft if not a.on_ground) if v]
     views.sort(key=lambda v: v["slant_km"])
@@ -455,7 +456,7 @@ async def identify_aircraft(hex_id: Optional[str] = None,
 
     # A registration or callsign alone still needs a hex, so find the live aircraft.
     if not hex_id and (registration or callsign):
-        path = (f"registration/{registration.upper()}" if registration
+        path = (f"reg/{registration.upper()}" if registration
                 else f"callsign/{callsign.upper()}")
         live = await feeds().global_query(path)
         if live.error:
@@ -506,8 +507,9 @@ async def identify_aircraft(hex_id: Optional[str] = None,
             result["seen_before"] = not store().is_first_sighting(hex_id)
 
     if not result.get("aircraft") and not result.get("route"):
-        result["note"] = ("No further details found. Coverage of the free aircraft "
-                          "databases is good but not complete.")
+        result["note"] = ("No further details found. The free aircraft databases are good "
+                          "but not complete, and one that is down right now looks the same "
+                          "from here. Only a real miss is remembered, so retrying is safe.")
     result["attribution"] = ["adsbdb.com", "hexdb.io", "planespotters.net"]
     return result
 
@@ -528,7 +530,7 @@ async def track_flight(callsign: Optional[str] = None,
         return {"error": "give a callsign or a registration"}
 
     path = (f"callsign/{callsign.upper()}" if callsign
-            else f"registration/{registration.upper()}")
+            else f"reg/{registration.upper()}")
     found = await feeds().global_query(path)
     if found.error:
         return _unavailable(found.error)
@@ -605,11 +607,15 @@ def _global_result(aircraft: list, obs: Optional[tuple[float, float]],
                    near_km: Optional[float]) -> list[dict]:
     rows = []
     for a in aircraft:
+        if a.on_ground:
+            continue
+        if near_km is not None and (a.lat is None or a.lon is None):
+            continue  # heard somewhere in the world, so it cannot be called near
         row = {"hex": a.hex, "callsign": a.callsign, "registration": a.registration,
                "type": a.type_code, "operator": a.operator,
                "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None,
                "position": {"lat": a.lat, "lon": a.lon}}
-        if obs and a.lat is not None and a.lon is not None:
+        if obs:
             s = describe(obs[0], obs[1], a.lat, a.lon, a.altitude_ft)
             if near_km is not None and s.ground_km > near_km:
                 continue
@@ -617,8 +623,13 @@ def _global_result(aircraft: list, obs: Optional[tuple[float, float]],
             row["look_direction"] = s.look_direction
             row["elevation_deg"] = round(s.elevation_deg, 1)
         rows.append(row)
-    rows.sort(key=lambda r: r.get("distance_km", math.inf))
+    # Known positions first: the list is cut at 60, and one without a position says little.
+    rows.sort(key=lambda r: (r["position"]["lat"] is None, r.get("distance_km", math.inf)))
     return rows
+
+
+def _without_position(rows: list[dict]) -> int:
+    return sum(r["position"]["lat"] is None for r in rows)
 
 
 @_tool("Military Aircraft", directory=False)
@@ -636,7 +647,8 @@ async def military_aircraft(near_me: bool = False, within_km: float = 400,
     if result.error:
         return _unavailable(result.error)
     rows = _global_result(result.aircraft, obs, within_km if near_me else None)
-    return {"count": len(rows), "aircraft": rows[:60],
+    return {"count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:60],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
             "attribution": ["adsb.lol (ODbL 1.0)"]}
 
@@ -649,32 +661,22 @@ async def emergencies() -> dict:
     normal and desirable answer, not a failure.
     """
     codes = {"7700": "general emergency", "7600": "radio failure", "7500": "unlawful interference"}
-    # Sequential, not gathered: these are three whole-world queries against one service,
-    # and firing them at once is what earned an HTTP 420 in testing. The rate limiter
-    # would space them anyway; doing it in order keeps the intent obvious.
-    results = [await feeds().global_query(f"squawk/{c}") for c in codes]
-    if all(r.error for r in results):
-        return _unavailable(results[0].error or "adsb.lol unavailable")
-    out = []
-    for code, result in zip(codes, results):
-        for a in result.aircraft:
-            out.append({"squawk": code, "meaning": codes[code], "hex": a.hex,
-                        "callsign": a.callsign, "registration": a.registration,
-                        "type": a.type_code,
-                        "position": {"lat": a.lat, "lon": a.lon},
-                        "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None})
-    response: dict[str, Any] = {
+    # One request for all three codes. Keyless access is about ten requests a minute.
+    result = await feeds().global_query(f"sqk/{','.join(codes)}")
+    if result.error:
+        return _unavailable(result.error)
+    out = [{"squawk": a.squawk, "meaning": codes.get(a.squawk or ""), "hex": a.hex,
+            "callsign": a.callsign, "registration": a.registration, "type": a.type_code,
+            "position": {"lat": a.lat, "lon": a.lon},
+            "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None}
+           for a in result.aircraft]
+    return {
         "count": len(out),
         "aircraft": out,
         "note": ("Zero is the usual result. A squawk can also be set briefly by mistake, "
                  "so treat a single hit as unconfirmed."),
         "attribution": ["adsb.lol (ODbL 1.0)"],
     }
-    unchecked = [c for c, r in zip(codes, results) if r.error]
-    if unchecked:
-        response["partial"] = (f"Could not check {', '.join(unchecked)} — "
-                               f"{results[0].error}. Zero here is not conclusive.")
-    return response
 
 
 @_tool("Find by Aircraft Type")
@@ -692,7 +694,8 @@ async def find_by_type(type_code: str, near_me: bool = False, within_km: float =
     if result.error:
         return _unavailable(result.error)
     rows = _global_result(result.aircraft, obs, within_km if near_me else None)
-    return {"type": code, "count": len(rows), "aircraft": rows[:60],
+    return {"type": code, "count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:60],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
             "attribution": ["adsb.lol (ODbL 1.0)"]}
 
@@ -711,6 +714,8 @@ async def interesting_nearby(lat: Optional[float] = None, lon: Optional[float] =
         feeds().snapshot(obs_lat, obs_lon, max(1, min(MAX_RADIUS_NM, radius_nm))),
         weather.current(obs_lat, obs_lon),
     )
+    if snap.error:
+        return _unavailable(snap.error)
 
     found = []
     for a in snap.aircraft:
@@ -766,14 +771,17 @@ async def track_history(hex_id: Optional[str] = None,
         return {"error": f"malformed callsign: {callsign!r}"}
 
     if not hex_id:
-        if registration:
-            identity = await enricher().aircraft_by_registration(registration)
-            # adsbdb returns the hex as mode_s; fall back to a live lookup if it misses.
-            hex_id = await _hex_for(registration=registration, identity=identity)
-        elif callsign:
-            hex_id = await _hex_for(callsign=callsign)
-        else:
+        if not registration and not callsign:
             return {"error": "give a hex, registration, or callsign"}
+        try:
+            if registration:
+                identity = await enricher().aircraft_by_registration(registration)
+                # adsbdb returns the hex as mode_s; fall back to a live lookup if it misses.
+                hex_id = await _hex_for(registration=registration, identity=identity)
+            else:
+                hex_id = await _hex_for(callsign=callsign)
+        except Unavailable as exc:
+            return _unavailable(str(exc))
 
     if not hex_id:
         return {"found": False,
@@ -781,7 +789,10 @@ async def track_history(hex_id: Optional[str] = None,
                          "resolves while the flight is airborne; a registration needs "
                          "to be known to adsbdb.")}
 
-    payload = await tracer().fetch(hex_id)
+    try:
+        payload = await tracer().fetch(hex_id)
+    except Unavailable as exc:
+        return _unavailable(str(exc))
     if payload is None:
         return {"found": False, "hex": hex_id,
                 "note": ("No trace available. Either adsb.lol has not seen this "
@@ -796,10 +807,12 @@ async def _hex_for(registration: Optional[str] = None,
     """Resolve a registration or callsign to an ICAO hex, database first, live second."""
     if identity is not None and getattr(identity, "hex", None):
         return identity.hex
-    path = (f"registration/{registration.upper()}" if registration
+    path = (f"reg/{registration.upper()}" if registration
             else f"callsign/{callsign.upper()}")
     live = await feeds().global_query(path)
-    if live.error or not live.aircraft:
+    if live.error:
+        raise Unavailable(live.error)
+    if not live.aircraft:
         return None
     return live.aircraft[0].hex
 
@@ -813,8 +826,8 @@ async def airport_activity(icao: str, radius_nm: int = 20) -> dict:
 
     This is NOT a departure board. Nothing in this data knows a schedule, a gate, or
     which airport a flight is bound for — a jet climbing out near the field is inferred
-    to be departing it. In a metro area with several airports close together, a
-    neighbour's traffic can be misattributed.
+    to be departing it. Traffic nearer to, or lined up with, a neighbouring major airport
+    is counted separately, though in a busy metro area some can still be misattributed.
     """
     code = icao.strip().upper()
     if not airports.is_valid_icao(code):
@@ -827,13 +840,18 @@ async def airport_activity(icao: str, radius_nm: int = 20) -> dict:
     elif cached == {}:
         return {"error": f"unknown airport: {code}"}
     else:
-        field = await airports.lookup(code)
+        try:
+            field = await airports.lookup(code)
+        except Unavailable as exc:
+            return _unavailable(str(exc))
         store().put_enrichment("airport", code, vars(field) if field else {})
         if field is None:
             return {"error": f"unknown airport: {code}"}
 
     snap = await feeds().snapshot(field.lat, field.lon,
                                  max(1, min(MAX_RADIUS_NM, radius_nm)))
+    if snap.error:
+        return _unavailable(snap.error)
     activity = airports.describe_activity(snap.aircraft, field)
     activity |= _snapshot_meta(snap)
     note = _coverage_note(len(snap.aircraft))
@@ -850,7 +868,10 @@ async def airline_info(code: str) -> dict:
     its IATA code, country, and the radio callsign crews actually say.
     """
     cleaned = code.strip().upper()
-    result = await airports.airline(cleaned)
+    try:
+        result = await airports.airline(cleaned)
+    except Unavailable as exc:
+        return _unavailable(str(exc))
     if not result:
         return {"found": False,
                 "note": (f"No airline found for {cleaned!r}. Callsign prefixes are ICAO "
@@ -881,37 +902,54 @@ async def privacy_blocked_aircraft(near_me: bool = False, within_km: float = 400
     for r in pia_rows:
         r["programme"] = "PIA"
     rows.extend(pia_rows)
-    rows.sort(key=lambda r: r.get("distance_km", math.inf))
+    rows.sort(key=lambda r: (r["position"]["lat"] is None, r.get("distance_km", math.inf)))
+    missing = "LADD" if ladd.error else "PIA" if pia.error else None
 
-    return {"count": len(rows), "aircraft": rows[:40],
+    return {"count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:40],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
+            **({"incomplete": f"{missing} aircraft could not be checked, so the count is "
+                              f"too low: {ladd.error or pia.error}"} if missing else {}),
             "note": ("Identity is deliberately obscured on these aircraft. Speculating "
                      "about who is aboard is not something this data supports."),
             "attribution": ["adsb.lol (ODbL 1.0)"]}
 
 
+async def _area(lat: Optional[float], lon: Optional[float],
+                radius_nm: float) -> tuple[Snapshot, dict[str, Any]]:
+    """Everything around a place, for the tools that count or rank.
+
+    The feeds once answered for the whole planet in one request and no longer do, so the
+    area travels with every count: a number without it would read as a worldwide total.
+    """
+    centre_lat, centre_lon = resolve_location(lat, lon)
+    radius = max(1, min(MAX_RADIUS_NM, round(radius_nm)))
+    snap = await feeds().snapshot(centre_lat, centre_lon, radius)
+    return snap, {"lat": centre_lat, "lon": centre_lon, "radius_nm": radius}
+
+
 @_tool("Airline Fleet View")
-async def fleet_view(airline: str, limit: int = 60) -> dict:
-    """Every flight an airline currently has airborne, worldwide.
+async def fleet_view(airline: str, lat: Optional[float] = None, lon: Optional[float] = None,
+                     radius_nm: int = MAX_RADIUS_NM, limit: int = 60) -> dict:
+    """An airline's flights around a location, up to 250 nm (463 km) out.
 
     Give the ICAO airline code — the three-letter prefix on a callsign. BAW is British
     Airways, UAE is Emirates, DAL is Delta, JBU is JetBlue. Use `airline_info` if you
     only have the two-letter IATA code.
 
-    Reads one shared global snapshot rather than querying per aircraft, so it is cheap
-    to ask repeatedly. Only aircraft within volunteer receiver coverage appear — a
-    long-haul fleet will be under-counted while its aircraft are over oceans.
+    Not the airline's whole fleet: free feeds only answer for a circle. To look at an
+    airline's operation, centre it on the hub.
     """
     code = airline.strip().upper()
     if not is_valid_callsign(code) or len(code) != 3 or not code.isalpha():
         return {"error": f"expected a three-letter ICAO airline code, got {airline!r}. "
                          f"BAW, UAE, DAL, JBU. Use airline_info to convert from IATA."}
 
-    snapshot = await world().sweep()
-    if snapshot.error:
-        return _unavailable(snapshot.error)
+    snap, area = await _area(lat, lon, radius_nm)
+    if snap.error:
+        return _unavailable(snap.error)
 
-    matches = [a for a in snapshot.aircraft if world_mod.callsign_prefix(a) == code]
+    matches = [a for a in snap.aircraft if airports.callsign_prefix(a) == code]
     matches.sort(key=lambda a: -(a.altitude_ft or 0))
 
     airborne = [a for a in matches if not a.on_ground]
@@ -929,20 +967,22 @@ async def fleet_view(airline: str, limit: int = 60) -> dict:
         if a.type_code:
             by_type[a.type_code] = by_type.get(a.type_code, 0) + 1
 
-    details = await airports.airline(code)
+    try:
+        details = await airports.airline(code)
+    except Unavailable:
+        details = None
     return {
         "airline": details or {"icao": code},
+        "area": area,
         "total_seen": len(matches),
         "airborne": len(airborne),
         "on_ground": len(matches) - len(airborne),
         "by_type": dict(sorted(by_type.items(), key=lambda kv: -kv[1])),
         "aircraft": rows,
-        "snapshot_age_seconds": round(snapshot.age_seconds),
         "coverage_caveat": (
-            "Counts only aircraft within volunteer ADS-B coverage. Long-haul fleets are "
-            "under-counted while over oceans, and this is not the airline's full fleet — "
-            "only what is transmitting and being heard right now."),
-        "attribution": ["adsb.lol (ODbL 1.0)"],
+            "Counts only this area, and only aircraft volunteer ADS-B receivers can hear. "
+            "The airline has more in the air elsewhere; never present this as its fleet."),
+        **_snapshot_meta(snap),
     }
 
 
@@ -955,19 +995,38 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
                            near_me: bool = False, within_km: float = 400,
                            lat: Optional[float] = None, lon: Optional[float] = None,
                            limit: int = 40) -> dict:
-    snapshot = await world().sweep()
-    if snapshot.error:
-        return _unavailable(snapshot.error)
-
-    obs = resolve_location(lat, lon) if near_me else None
     code = airline.strip().upper() if airline else None
     wanted_type = type_code.strip().upper() if type_code else None
+    if wanted_type and not is_valid_callsign(wanted_type):
+        return {"error": f"malformed type code: {type_code!r}"}
+
+    # adsb.lol answers worldwide for one type, or for military. Anything else, or a search
+    # that fits inside one circle, is asked of the area so that both feeds contribute.
+    worldwide = (f"type/{wanted_type}" if wanted_type else "mil" if military_only else None)
+    if near_me and within_km <= MAX_RADIUS_KM:
+        worldwide = None
+
+    obs = resolve_location(lat, lon) if near_me or worldwide is None else None
+    if worldwide:
+        found = await feeds().global_query(worldwide)
+        if found.error:
+            return _unavailable(found.error)
+        candidates, meta = found.aircraft, {"attribution": ["adsb.lol (ODbL 1.0)"]}
+        scope = f"within {within_km:.0f} km" if near_me else "worldwide"
+    else:
+        # Without near_me nobody chose a distance, so cover all there is.
+        within_km = max(1.0, min(within_km, MAX_RADIUS_KM)) if near_me else MAX_RADIUS_KM
+        snap, _ = await _area(*obs, math.ceil(within_km / 1.852))
+        if snap.error:
+            return _unavailable(snap.error)
+        candidates, meta = snap.aircraft, _snapshot_meta(snap)
+        scope = f"within {within_km:.0f} km of {obs[0]:.2f}, {obs[1]:.2f}, not worldwide"
 
     matches = []
-    for a in snapshot.aircraft:
+    for a in candidates:
         if a.on_ground:
             continue
-        if code and world_mod.callsign_prefix(a) != code:
+        if code and airports.callsign_prefix(a) != code:
             continue
         if wanted_type and (a.type_code or "").upper() != wanted_type:
             continue
@@ -983,6 +1042,8 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
             continue
         if max_speed_kt is not None and (speed is None or speed > max_speed_kt):
             continue
+        if obs and (a.lat is None or a.lon is None):
+            continue
 
         row = {
             "callsign": a.callsign, "registration": a.registration,
@@ -993,7 +1054,7 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
             "military": a.is_military,
             "position": {"lat": a.lat, "lon": a.lon},
         }
-        if obs and a.lat is not None and a.lon is not None:
+        if obs:
             s = describe(obs[0], obs[1], a.lat, a.lon, altitude)
             if s.ground_km > within_km:
                 continue
@@ -1004,17 +1065,16 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
 
     matches.sort(key=lambda r: r.get("distance_km", -(r["altitude_ft"] or 0)))
     return {
+        "scope": scope,
         "matched": len(matches),
         "returned": min(len(matches), limit),
         "filters": {k: v for k, v in {
             "airline": code, "type": wanted_type,
             "min_altitude_ft": min_altitude_ft, "max_altitude_ft": max_altitude_ft,
             "min_speed_kt": min_speed_kt, "max_speed_kt": max_speed_kt,
-            "military_only": military_only or None,
-            "within_km": within_km if near_me else None}.items() if v is not None},
+            "military_only": military_only or None}.items() if v is not None},
         "aircraft": matches[:limit],
-        "snapshot_age_seconds": round(snapshot.age_seconds),
-        "attribution": ["adsb.lol (ODbL 1.0)"],
+        **meta,
     }
 
 
@@ -1032,10 +1092,10 @@ if DIRECTORY_EDITION:
                               limit: int = 40) -> dict:
         """Find airborne aircraft matching any combination of filters.
 
-        Filter by airline (ICAO code), aircraft type, altitude band, or speed band —
-        worldwide, or within a distance of a location. This is the general search:
-        "any 747s above 40,000 feet", "Lufthansa aircraft below 10,000 feet near me",
-        "anything doing over 500 knots".
+        Filter by airline (ICAO code), aircraft type, altitude band, or speed band. With
+        a type_code this searches worldwide ("any 747s above 40,000 feet"); without one it
+        covers up to 463 km (250 nm) around a location ("Lufthansa aircraft below 10,000
+        feet near me", "anything doing over 500 knots"). The scope field says which.
         """
         return await _search_aircraft(airline, type_code, min_altitude_ft, max_altitude_ft,
                                       min_speed_kt, max_speed_kt, False, near_me,
@@ -1054,133 +1114,115 @@ else:
         """Find airborne aircraft matching any combination of filters.
 
         Filter by airline (ICAO code), aircraft type, altitude band, speed band, or
-        military status — worldwide, or within a distance of a location. This is the
-        general search: "any 747s above 40,000 feet", "Lufthansa aircraft below 10,000
-        feet near me", "anything doing over 500 knots".
+        military status. With a type_code or military_only this searches worldwide ("any
+        747s above 40,000 feet"); otherwise it covers up to 463 km (250 nm) around a
+        location ("Lufthansa aircraft below 10,000 feet near me", "anything doing over
+        500 knots"). The scope field says which.
         """
         return await _search_aircraft(airline, type_code, min_altitude_ft, max_altitude_ft,
                                       min_speed_kt, max_speed_kt, military_only, near_me,
                                       within_km, lat, lon, limit)
 
 
-@_tool("Global Stats")
-async def global_stats() -> dict:
-    """How much is flying right now, worldwide: totals, busiest types and airlines.
+@_tool("Area Stats")
+async def area_stats(lat: Optional[float] = None, lon: Optional[float] = None,
+                     radius_nm: int = MAX_RADIUS_NM) -> dict:
+    """How much is flying around a location: totals, busiest types and airlines.
 
-    A single shared snapshot of everything volunteer receivers can hear. Note this is
-    always an undercount of real global traffic — oceans, Africa and central Asia have
-    little to no receiver coverage, so those aircraft are simply absent.
+    Covers up to 250 nm (463 km) out, roughly New York to Washington. There is no free
+    source for a worldwide total, so don't scale this up into one.
     """
-    snapshot = await world().sweep()
-    if snapshot.error:
-        return _unavailable(snapshot.error)
+    snap, area = await _area(lat, lon, radius_nm)
+    if snap.error:
+        return _unavailable(snap.error)
 
-    airborne = [a for a in snapshot.aircraft if not a.on_ground]
+    airborne = [a for a in snap.aircraft if not a.on_ground]
     by_type: dict[str, int] = {}
     by_airline: dict[str, int] = {}
-    bands = {"below_10k": 0, "10k_to_30k": 0, "above_30k": 0}
+    bands = {"below_10k": 0, "10k_to_30k": 0, "above_30k": 0, "unknown": 0}
 
     for a in airborne:
         if a.type_code:
             by_type[a.type_code] = by_type.get(a.type_code, 0) + 1
-        prefix = world_mod.callsign_prefix(a)
+        prefix = airports.callsign_prefix(a)
         if prefix:
             by_airline[prefix] = by_airline.get(prefix, 0) + 1
-        altitude = a.altitude_ft or 0
-        if altitude < 10000:
+        if a.altitude_ft is None:
+            bands["unknown"] += 1
+        elif a.altitude_ft < 10000:
             bands["below_10k"] += 1
-        elif altitude < 30000:
+        elif a.altitude_ft < 30000:
             bands["10k_to_30k"] += 1
         else:
             bands["above_30k"] += 1
 
     top = lambda d, n: dict(sorted(d.items(), key=lambda kv: -kv[1])[:n])  # noqa: E731
-    return {
+    result = {
+        "area": area,
         "airborne": len(airborne),
-        "on_ground": len(snapshot.aircraft) - len(airborne),
-        "total_tracked": len(snapshot.aircraft),
+        "on_ground": len(snap.aircraft) - len(airborne),
+        "total_tracked": len(snap.aircraft),
         "military_airborne": sum(1 for a in airborne if a.is_military),
         "altitude_bands": bands,
         "busiest_types": top(by_type, 15),
         "busiest_airlines": top(by_airline, 15),
-        "snapshot_age_seconds": round(snapshot.age_seconds),
         "undercount_warning": (
-            "This counts only aircraft heard by volunteer receivers. Real global traffic "
-            "is substantially higher — oceanic, African and central Asian airspace is "
-            "largely uncovered. Treat this as 'what the network can see', not a census."),
-        "attribution": ["adsb.lol (ODbL 1.0)"],
+            "This counts only aircraft heard by volunteer receivers in this area. Real "
+            "traffic is higher, above all low down and over water."),
+        **_snapshot_meta(snap),
     }
+    note = _coverage_note(len(snap.aircraft))
+    if note:
+        result["coverage_note"] = note
+    return result
 
 
 @_tool("Busiest Airports")
-async def busiest_airports(limit: int = 15, country: Optional[str] = None) -> dict:
-    """Which major airports have the most traffic around them right now.
+async def busiest_airports(lat: Optional[float] = None, lon: Optional[float] = None,
+                           radius_nm: int = MAX_RADIUS_NM, limit: int = 15) -> dict:
+    """Which major airports around a location have the most traffic right now.
 
-    Counts aircraft on the ground or manoeuvring near each of ~1,150 major airports,
-    from one shared global snapshot. Optionally filter to a two-letter country code
-    such as US, GB or IN.
+    Counts aircraft on the ground or manoeuvring near each major airport within up to
+    250 nm (463 km). This can't rank a whole country or the world.
 
-    This measures observed activity, not scheduled movements, and it favours airports in
+    It measures observed activity, not scheduled movements, and it favours airports in
     well-covered regions — a busy airport with no nearby receivers will look quiet.
     """
-    snapshot = await world().sweep()
-    if snapshot.error:
-        return _unavailable(snapshot.error)
+    snap, area = await _area(lat, lon, radius_nm)
+    if snap.error:
+        return _unavailable(snap.error)
 
-    fields = airport_data.MAJOR_AIRPORTS
-    if country:
-        code = country.strip().upper()
-        fields = tuple(f for f in fields if f.country == code)
-        if not fields:
-            return {"error": f"no major airports known for country {code!r}"}
-
-    # Bucket aircraft into a coarse grid first, so this is not 6,000 x 1,150 comparisons.
-    grid: dict[tuple[int, int], list] = {}
-    for a in snapshot.aircraft:
-        if a.lat is None or a.lon is None:
+    # home_field gives each aircraft to ONE airport. Counting it for every field within
+    # range double-counts across neighbours — San Francisco and Oakland are 20 km apart,
+    # and a shared radius gave them identical totals, which is plainly wrong.
+    tally: dict[str, dict[str, Any]] = {}
+    for a in snap.aircraft:
+        field = airports.home_field(a)
+        if field is None or airports.classify(a, field)[0] == "overflying":
             continue
-        if (a.altitude_ft or 0) > airports.PATTERN_CEILING_FT and not a.on_ground:
-            continue
-        grid.setdefault((round(a.lat), round(a.lon)), []).append(a)
+        row = tally.setdefault(field.icao, {
+            "icao": field.icao, "iata": field.iata, "name": field.name,
+            "country": field.country, "on_ground": 0, "airborne_nearby": 0})
+        row["on_ground" if a.on_ground else "airborne_nearby"] += 1
 
-    # Assign each aircraft to its NEAREST airport only. Counting it for every field
-    # within range double-counts across neighbours — San Francisco and Oakland are 20 km
-    # apart, and a shared radius gave them identical totals, which is plainly wrong.
-    tally: dict[str, dict[str, int]] = {}
-    for cell, aircraft in grid.items():
-        candidates = [f for f in fields
-                      if abs(round(f.lat) - cell[0]) <= 1 and abs(round(f.lon) - cell[1]) <= 1]
-        if not candidates:
-            continue
-        for a in aircraft:
-            best, best_km = None, airports.NEAR_FIELD_KM
-            for f in candidates:
-                km = haversine_km(f.lat, f.lon, a.lat, a.lon)
-                if km < best_km:
-                    best, best_km = f, km
-            if best is None:
-                continue
-            row = tally.setdefault(best.icao, {"on_ground": 0, "airborne_nearby": 0})
-            row["on_ground" if a.on_ground else "airborne_nearby"] += 1
-
-    by_icao = {f.icao: f for f in fields}
-    counted = [{"icao": icao, "iata": by_icao[icao].iata, "name": by_icao[icao].name,
-                "country": by_icao[icao].country, **counts,
-                "total": counts["on_ground"] + counts["airborne_nearby"]}
-               for icao, counts in tally.items()]
+    counted = [row | {"total": row["on_ground"] + row["airborne_nearby"]}
+               for row in tally.values()]
     counted.sort(key=lambda r: -r["total"])
 
+    meta = _snapshot_meta(snap)
     return {
+        "area": area,
         "airports_ranked": len(counted),
         "airports": counted[:limit],
-        "snapshot_age_seconds": round(snapshot.age_seconds),
         "method": (
-            f"Each aircraft is counted once, at its nearest major airport within "
-            f"{airports.NEAR_FIELD_KM:.0f} km, either on the ground or below "
-            f"{airports.PATTERN_CEILING_FT:.0f} ft. Observed activity, not scheduled "
-            "movements, and biased toward regions with dense volunteer receiver "
-            "coverage — a busy airport with no receivers nearby will look quiet."),
-        "attribution": ["adsb.lol (ODbL 1.0)", "OurAirports (public domain)"],
+            f"Each aircraft is counted once, at the major airport it is nearest to or lined "
+            f"up with, within {airports.NEAR_FIELD_KM:.0f} km and less than "
+            f"{airports.PATTERN_CEILING_FT:.0f} ft above it, or on the ground there. "
+            "Observed activity, not scheduled movements, and biased toward places with "
+            "dense volunteer receiver coverage — a busy airport with no receivers nearby "
+            "will look quiet."),
+        **meta,
+        "attribution": [*meta["attribution"], "OurAirports (public domain)"],
     }
 
 
@@ -1214,8 +1256,9 @@ async def viewing_conditions(lat: Optional[float] = None,
 async def feed_health() -> dict:
     """Per-source health: latency, failures, and whether a circuit breaker is open.
 
-    These are volunteer-run services with no SLA. When one is down the others cover it,
-    which is why three are queried rather than one.
+    These are volunteer-run services with no SLA. When one is down the other covers it,
+    which is why two are queried rather than one. Also shows how much of adsb.lol's daily
+    request allowance is left.
     """
     report = {}
     for name, h in feeds().health_report().items():
@@ -1227,7 +1270,17 @@ async def feed_health() -> dict:
             "last_latency_s": round(h.last_latency, 3) if h.last_latency else None,
             "last_error": h.last_error,
         }
+    quota = feeds().quota
+    allowance: dict[str, Any] = {
+        "using_own_key": bool(adsb_lol_headers()),
+        "requests_per_day": round(quota.limit),
+        "remaining_approx": round(quota.remaining) if quota.reported else None,
+        "resets_in_hours": round(quota.resets_in_s / 3600, 1) if quota.reported else None,
+    }
+    if quota.blocked_for_s:
+        allowance["used_up"] = quota.message()
     return {"sources": report,
+            "adsb_lol_allowance": allowance,
             "note": "Merging feeds yields more aircraft than the best single source, so "
                     "a degraded source costs coverage, not just redundancy."}
 
