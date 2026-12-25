@@ -56,6 +56,12 @@ BACKGROUND_SHARE = 0.5
 #: few minutes instead would record aircraft that only adsb.lol hears as brief passes.
 BACKGROUND_MAX_SPACING_S = 60.0
 
+#: A 429 for no longer than this is about pace, not the day's allowance.
+#: Measured 2026-12-25 without a key: ten requests a minute, counted by the clock minute.
+BRIEF_BLOCK_S = 120.0
+#: A pause this short is worth sitting out when adsb.lol is the only source for an answer.
+MAX_PACE_WAIT_S = 20.0
+
 ADSB_LOL_KEY_VARIABLE = "SKYGLANCE_ADSB_LOL_KEY"
 
 #: Our mistake rather than the service being unwell, so not a reason to stop asking it
@@ -122,13 +128,19 @@ class Quota:
         if status == 429:
             wait = _number(headers.get("retry-after"))
             if wait is None:
-                wait = reset if reset is not None else BREAKER_COOLDOWN_S
+                spent = remaining == 0 and reset is not None
+                wait = reset if spent else BREAKER_COOLDOWN_S
             self._blocked_until = now + min(wait, DAY_S)
 
     @property
     def blocked_for_s(self) -> float:
         """Seconds until adsb.lol will answer again; 0 when it will answer now."""
         return max(0.0, self._blocked_until - time.monotonic())
+
+    async def sit_out_brief_block(self) -> None:
+        wait = self.blocked_for_s
+        if 0 < wait <= MAX_PACE_WAIT_S:
+            await asyncio.sleep(wait + 0.2)
 
     @property
     def resets_in_s(self) -> float:
@@ -141,6 +153,10 @@ class Quota:
         return self.resets_in_s / max(1.0, self.remaining * BACKGROUND_SHARE)
 
     def message(self) -> str:
+        # adsb.lol also answers 429 to a burst, with most of the day's allowance left.
+        if self.blocked_for_s <= BRIEF_BLOCK_S:
+            return ("adsb.lol asked us to slow down; try again in "
+                    f"{max(1, round(self.blocked_for_s))} seconds")
         minutes = max(1, round(self.blocked_for_s / 60))
         wait = f"{minutes} min" if minutes < 90 else f"{minutes / 60:.0f} h"
         hint = ("" if adsb_lol_headers() else
@@ -468,7 +484,8 @@ class FeedClient:
             return source_name, parsed
         except Exception as exc:  # noqa: BLE001 — any failure is just an unhealthy source
             state.failures += 1
-            if request_errors_trip_breaker or status not in _REQUEST_ERRORS:
+            paced = is_lol and status == 429  # Quota already holds us off for as long as asked
+            if not paced and (request_errors_trip_breaker or status not in _REQUEST_ERRORS):
                 state.consecutive_failures += 1
             state.last_error = f"{type(exc).__name__}: {exc}"
             state.last_latency = time.monotonic() - started
@@ -479,7 +496,7 @@ class FeedClient:
             return None
 
     async def global_query(self, path: str) -> GlobalResult:
-        """One of adsb.lol's whole-world endpoints: mil, squawk/X, type/X, ...
+        """One of adsb.lol's whole-world endpoints: mil, sqk/X, type/X, ...
 
         Goes through the same rate-slot reservation as a positional query. Skipping it
         was a real bug: three parallel squawk lookups plus a type lookup earned an
@@ -490,8 +507,18 @@ class FeedClient:
         "we could not ask" stay distinguishable — the same distinction the positional
         snapshot makes with its `error` field.
 
+        A brief 429 is waited out and tried once more, because no other feed can answer.
+
         `path` must be built from validated identifiers only — see enrich.is_well_formed.
         """
+        await self.quota.sit_out_brief_block()
+        result = await self._global_query_once(path)
+        if result.error and 0 < self.quota.blocked_for_s <= MAX_PACE_WAIT_S:
+            await self.quota.sit_out_brief_block()
+            result = await self._global_query_once(path)
+        return result
+
+    async def _global_query_once(self, path: str) -> GlobalResult:
         if self.quota.blocked_for_s:
             return GlobalResult([], self.quota.message())
         if self._health["adsb.lol"].circuit_open:

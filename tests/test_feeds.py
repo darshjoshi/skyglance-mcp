@@ -392,6 +392,34 @@ class TestAllowance:
         assert snap.degraded is True and snap.error is None
         await client.aclose()
 
+    async def test_a_burst_limit_is_not_a_spent_allowance(self):
+        """Seen live: a 429 with 438 of 500 requests left, and no Retry-After. It must
+        neither claim the day is spent nor wait for the daily reset."""
+        client, _, _ = self._client({
+            "x-ratelimit-limit": "500, 500;w=86400",
+            "x-ratelimit-remaining": "438", "x-ratelimit-reset": "80000"}, lol_status=429)
+        assert "slow down" in (await client.global_query("mil")).error
+        assert client.quota.blocked_for_s <= feeds.BREAKER_COOLDOWN_S
+        await client.aclose()
+
+    async def test_a_brief_pause_is_waited_out(self, monkeypatch):
+        """Seen live: keyless access is ten requests a minute, so a run of questions hit
+        a nine-second 429 and every worldwide tool failed until it passed."""
+        answers = [httpx.Response(429, headers={"retry-after": "0.1"}),
+                   httpx.Response(200, json={"ac": [{"hex": "a1"}]})]
+        client = FeedClient(httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r: answers.pop(0))))
+        result = await client.global_query("mil")
+        assert result.error is None and len(result.aircraft) == 1
+        await client.aclose()
+
+    async def test_being_paced_does_not_open_the_breaker(self):
+        client, _, _ = self._client({"retry-after": "60"}, lol_status=429)
+        for _ in range(feeds.FAILURES_BEFORE_OPEN):
+            await client._get_aircraft("adsb.lol", "https://api.adsb.lol/x")
+        assert client.health_report()["adsb.lol"].circuit_open is False
+        await client.aclose()
+
     async def test_key_goes_to_adsb_lol_and_nowhere_else(self, monkeypatch):
         monkeypatch.setenv(feeds.ADSB_LOL_KEY_VARIABLE, " secret ")
         client, _, keys = self._client()

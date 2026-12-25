@@ -4,7 +4,7 @@ answer has to say so: a regional number presented as a global one is simply wron
 import httpx
 import pytest
 
-from skyglance import server
+from skyglance import server, weather
 from skyglance.feeds import FeedClient
 
 NEW_YORK = {"lat": 40.7, "lon": -74.0}
@@ -41,6 +41,35 @@ AREA_TOOLS = [
     lambda: server.busiest_airports(**NEW_YORK),
     lambda: server.search_aircraft(airline="BAW", **NEW_YORK),
 ]
+
+
+@pytest.fixture
+def no_weather(monkeypatch):
+    async def unknown(lat, lon):
+        return weather.UNKNOWN
+    monkeypatch.setattr(server.weather, "current", unknown)
+
+
+class TestOutageEverywhere:
+    """Found by running every tool with the network down: these answered with a count of
+    zero and an error off to the side, which reads as an empty sky."""
+
+    @pytest.mark.parametrize("tool", [
+        lambda: server.whats_overhead(**NEW_YORK),
+        lambda: server.coming_overhead(**NEW_YORK),
+        lambda: server.nearest_aircraft(**NEW_YORK),
+        lambda: server.interesting_nearby(**NEW_YORK),
+        lambda: server.airport_activity("KEWR"),
+    ])
+    async def test_says_unavailable(self, feed, no_weather, monkeypatch, tmp_path, tool):
+        monkeypatch.setattr(server, "_store", server.Store(tmp_path / "s.db"))
+        feed([], status=503)
+        result = await tool()
+        assert result["available"] is False
+        assert "counts" not in result and "count" not in result
+
+    async def test_unknown_weather_is_not_good_weather(self, no_weather):
+        assert (await server.viewing_conditions(**NEW_YORK))["good_for_spotting"] is None
 
 
 class TestArea:
@@ -135,3 +164,55 @@ class TestAirportActivity:
         monkeypatch.setattr(server.airports, "lookup", down)
         assert (await server.airport_activity("KTEB"))["available"] is False
         assert server.store().get_enrichment("airport", "KTEB") is None
+
+
+class TestEmergencies:
+    async def test_all_codes_in_one_request(self, feed):
+        paths = feed([plane("a1", squawk="7600"), plane("a2", squawk="7700")])
+        result = await server.emergencies()
+        assert paths == ["/v2/sqk/7700,7600,7500"]
+        assert [a["meaning"] for a in result["aircraft"]] == ["radio failure", "general emergency"]
+
+
+class TestWorldwideLists:
+    """Seen live: 22 of 31 military aircraft had no position, and every one of them was
+    listed as within 400 km of Newark."""
+
+    AIRCRAFT = [plane("nopos", lat=None, lon=None), plane("far", lat=0.0, lon=0.0),
+                plane("near"), plane("parked", alt_baro="ground")]
+    TOOLS = [
+        lambda **kw: server.military_aircraft(**kw, **NEW_YORK),
+        lambda **kw: server.find_by_type("C17", **kw, **NEW_YORK),
+        lambda **kw: server.privacy_blocked_aircraft(**kw, **NEW_YORK),
+    ]
+
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_near_me_needs_a_position(self, feed, tool):
+        feed(self.AIRCRAFT)
+        result = await tool(near_me=True)
+        assert {a["hex"] for a in result["aircraft"]} == {"near"}
+
+    @pytest.mark.parametrize("tool", TOOLS)
+    async def test_worldwide_lists_positions_first_and_only_the_airborne(self, feed, tool):
+        feed(self.AIRCRAFT)
+        result = await tool()
+        assert {a["hex"] for a in result["aircraft"]} == {"near", "far", "nopos"}
+        assert result["aircraft"][-1]["hex"] == "nopos"
+
+    async def test_search_near_me_needs_a_position(self, feed):
+        feed([plane("a1", t="C17", lat=None, lon=None), plane("a2", t="C17", r="N1")])
+        result = await server.search_aircraft(type_code="C17", near_me=True,
+                                              within_km=5000, **NEW_YORK)
+        assert [a["registration"] for a in result["aircraft"]] == ["N1"]
+
+    async def test_half_an_answer_says_so(self, monkeypatch):
+        def handler(request):
+            if request.url.path.endswith("pia"):
+                return httpx.Response(500)
+            return httpx.Response(200, json={"ac": [plane("a1")]})
+
+        monkeypatch.setattr(server, "_feeds", FeedClient(
+            httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+        result = await server.privacy_blocked_aircraft()
+        assert result["count"] == 1
+        assert result["incomplete"].startswith("PIA")

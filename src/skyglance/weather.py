@@ -43,15 +43,16 @@ class Conditions:
     cloud_base_low_pct: Optional[int] = None
 
     @property
-    def permits_viewing(self) -> bool:
+    def permits_viewing(self) -> Optional[bool]:
+        """None when the weather could not be fetched: unknown is not clear."""
         if self.cloud_cover_pct is None:
-            return True
+            return None
         return self.cloud_cover_pct <= OVERCAST_THRESHOLD
 
-    def permits_viewing_at(self, altitude_ft: Optional[float]) -> bool:
+    def permits_viewing_at(self, altitude_ft: Optional[float]) -> Optional[bool]:
         """Overcast hides cruise traffic but not an airliner on final approach."""
-        if self.permits_viewing:
-            return True
+        if self.permits_viewing is not False:
+            return self.permits_viewing
         return altitude_ft is not None and altitude_ft <= UNDER_THE_DECK_FT
 
 

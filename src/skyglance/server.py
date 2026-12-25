@@ -330,6 +330,8 @@ async def whats_overhead(lat: Optional[float] = None, lon: Optional[float] = Non
         feeds().snapshot(obs_lat, obs_lon, radius),
         weather.current(obs_lat, obs_lon),
     )
+    if snap.error:
+        return _unavailable(snap.error)
 
     views = [v for v in (_view(a, obs_lat, obs_lon)
                          for a in snap.aircraft if not a.on_ground) if v]
@@ -371,6 +373,8 @@ async def coming_overhead(lat: Optional[float] = None,
     obs_lat, obs_lon = resolve_location(lat, lon)
     _maybe_start_poller()
     snap = await feeds().snapshot(obs_lat, obs_lon, 60)
+    if snap.error:
+        return _unavailable(snap.error)
 
     imminent, inbound = [], []
     for a in snap.aircraft:
@@ -416,6 +420,8 @@ async def nearest_aircraft(lat: Optional[float] = None, lon: Optional[float] = N
     """The closest aircraft right now, by slant range, whether or not they're visible."""
     obs_lat, obs_lon = resolve_location(lat, lon)
     snap = await feeds().snapshot(obs_lat, obs_lon, 60)
+    if snap.error:
+        return _unavailable(snap.error)
     views = [v for v in (_view(a, obs_lat, obs_lon)
                          for a in snap.aircraft if not a.on_ground) if v]
     views.sort(key=lambda v: v["slant_km"])
@@ -601,11 +607,15 @@ def _global_result(aircraft: list, obs: Optional[tuple[float, float]],
                    near_km: Optional[float]) -> list[dict]:
     rows = []
     for a in aircraft:
+        if a.on_ground:
+            continue
+        if near_km is not None and (a.lat is None or a.lon is None):
+            continue  # heard somewhere in the world, so it cannot be called near
         row = {"hex": a.hex, "callsign": a.callsign, "registration": a.registration,
                "type": a.type_code, "operator": a.operator,
                "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None,
                "position": {"lat": a.lat, "lon": a.lon}}
-        if obs and a.lat is not None and a.lon is not None:
+        if obs:
             s = describe(obs[0], obs[1], a.lat, a.lon, a.altitude_ft)
             if near_km is not None and s.ground_km > near_km:
                 continue
@@ -613,8 +623,13 @@ def _global_result(aircraft: list, obs: Optional[tuple[float, float]],
             row["look_direction"] = s.look_direction
             row["elevation_deg"] = round(s.elevation_deg, 1)
         rows.append(row)
-    rows.sort(key=lambda r: r.get("distance_km", math.inf))
+    # Known positions first: the list is cut at 60, and one without a position says little.
+    rows.sort(key=lambda r: (r["position"]["lat"] is None, r.get("distance_km", math.inf)))
     return rows
+
+
+def _without_position(rows: list[dict]) -> int:
+    return sum(r["position"]["lat"] is None for r in rows)
 
 
 @_tool("Military Aircraft", directory=False)
@@ -632,7 +647,8 @@ async def military_aircraft(near_me: bool = False, within_km: float = 400,
     if result.error:
         return _unavailable(result.error)
     rows = _global_result(result.aircraft, obs, within_km if near_me else None)
-    return {"count": len(rows), "aircraft": rows[:60],
+    return {"count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:60],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
             "attribution": ["adsb.lol (ODbL 1.0)"]}
 
@@ -645,33 +661,22 @@ async def emergencies() -> dict:
     normal and desirable answer, not a failure.
     """
     codes = {"7700": "general emergency", "7600": "radio failure", "7500": "unlawful interference"}
-    # Sequential, not gathered: these are three whole-world queries against one service,
-    # and firing them at once is what earned an HTTP 420 in testing. The rate limiter
-    # would space them anyway; doing it in order keeps the intent obvious.
-    results = [await feeds().global_query(f"sqk/{c}") for c in codes]
-    if all(r.error for r in results):
-        return _unavailable(results[0].error or "adsb.lol unavailable")
-    out = []
-    for code, result in zip(codes, results):
-        for a in result.aircraft:
-            out.append({"squawk": code, "meaning": codes[code], "hex": a.hex,
-                        "callsign": a.callsign, "registration": a.registration,
-                        "type": a.type_code,
-                        "position": {"lat": a.lat, "lon": a.lon},
-                        "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None})
-    response: dict[str, Any] = {
+    # One request for all three codes. Keyless access is about ten requests a minute.
+    result = await feeds().global_query(f"sqk/{','.join(codes)}")
+    if result.error:
+        return _unavailable(result.error)
+    out = [{"squawk": a.squawk, "meaning": codes.get(a.squawk or ""), "hex": a.hex,
+            "callsign": a.callsign, "registration": a.registration, "type": a.type_code,
+            "position": {"lat": a.lat, "lon": a.lon},
+            "altitude_ft": round(a.altitude_ft) if a.altitude_ft is not None else None}
+           for a in result.aircraft]
+    return {
         "count": len(out),
         "aircraft": out,
         "note": ("Zero is the usual result. A squawk can also be set briefly by mistake, "
                  "so treat a single hit as unconfirmed."),
         "attribution": ["adsb.lol (ODbL 1.0)"],
     }
-    unchecked = [c for c, r in zip(codes, results) if r.error]
-    if unchecked:
-        reason = next(r.error for r in results if r.error)
-        response["partial"] = (f"Could not check {', '.join(unchecked)} — "
-                               f"{reason}. Zero here is not conclusive.")
-    return response
 
 
 @_tool("Find by Aircraft Type")
@@ -689,7 +694,8 @@ async def find_by_type(type_code: str, near_me: bool = False, within_km: float =
     if result.error:
         return _unavailable(result.error)
     rows = _global_result(result.aircraft, obs, within_km if near_me else None)
-    return {"type": code, "count": len(rows), "aircraft": rows[:60],
+    return {"type": code, "count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:60],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
             "attribution": ["adsb.lol (ODbL 1.0)"]}
 
@@ -708,6 +714,8 @@ async def interesting_nearby(lat: Optional[float] = None, lon: Optional[float] =
         feeds().snapshot(obs_lat, obs_lon, max(1, min(MAX_RADIUS_NM, radius_nm))),
         weather.current(obs_lat, obs_lon),
     )
+    if snap.error:
+        return _unavailable(snap.error)
 
     found = []
     for a in snap.aircraft:
@@ -842,6 +850,8 @@ async def airport_activity(icao: str, radius_nm: int = 20) -> dict:
 
     snap = await feeds().snapshot(field.lat, field.lon,
                                  max(1, min(MAX_RADIUS_NM, radius_nm)))
+    if snap.error:
+        return _unavailable(snap.error)
     activity = airports.describe_activity(snap.aircraft, field)
     activity |= _snapshot_meta(snap)
     note = _coverage_note(len(snap.aircraft))
@@ -892,10 +902,14 @@ async def privacy_blocked_aircraft(near_me: bool = False, within_km: float = 400
     for r in pia_rows:
         r["programme"] = "PIA"
     rows.extend(pia_rows)
-    rows.sort(key=lambda r: r.get("distance_km", math.inf))
+    rows.sort(key=lambda r: (r["position"]["lat"] is None, r.get("distance_km", math.inf)))
+    missing = "LADD" if ladd.error else "PIA" if pia.error else None
 
-    return {"count": len(rows), "aircraft": rows[:40],
+    return {"count": len(rows), "without_position": _without_position(rows),
+            "aircraft": rows[:40],
             "scope": f"within {within_km:.0f} km" if near_me else "worldwide",
+            **({"incomplete": f"{missing} aircraft could not be checked, so the count is "
+                              f"too low: {ladd.error or pia.error}"} if missing else {}),
             "note": ("Identity is deliberately obscured on these aircraft. Speculating "
                      "about who is aboard is not something this data supports."),
             "attribution": ["adsb.lol (ODbL 1.0)"]}
@@ -1028,6 +1042,8 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
             continue
         if max_speed_kt is not None and (speed is None or speed > max_speed_kt):
             continue
+        if obs and (a.lat is None or a.lon is None):
+            continue
 
         row = {
             "callsign": a.callsign, "registration": a.registration,
@@ -1038,7 +1054,7 @@ async def _search_aircraft(airline: Optional[str] = None, type_code: Optional[st
             "military": a.is_military,
             "position": {"lat": a.lat, "lon": a.lon},
         }
-        if obs and a.lat is not None and a.lon is not None:
+        if obs:
             s = describe(obs[0], obs[1], a.lat, a.lon, altitude)
             if s.ground_km > within_km:
                 continue

@@ -162,7 +162,7 @@ Free services, no API key required, $0/month. Full terms in [NOTICE.md](NOTICE.m
 
 Both position feeds are queried in parallel and **merged**, not failed over. Measured over Newark on 2026-08-02, when a third feed (airplanes.live) was still in the mix: 52 aircraft from the best single source, **61 from the union — 17% more**. Merging buys coverage as well as redundancy. airplanes.live has since closed its API to anyone who hasn't contacted them first, so SkyGlance no longer queries it.
 
-adsb.lol allows 500 requests a day without a key. SkyGlance spends those on your questions: background history recording uses adsb.fi and turns to adsb.lol only when adsb.fi fails, or when your own key has room. Neither feed answers for more than 250 nm at a time, so counts and rankings cover an area, not the world. Finding one aircraft type, callsign or registration still works worldwide.
+adsb.lol allows 500 requests a day without a key, and about ten a minute. SkyGlance spends those on your questions: background history recording uses adsb.fi and turns to adsb.lol only when adsb.fi fails, or when your own key has room. Neither feed answers for more than 250 nm at a time, so counts and rankings cover an area, not the world. Finding one aircraft type, callsign or registration still works worldwide.
 
 Each source sits behind a circuit breaker (three strikes, 30-second cooldown). These are volunteers paying for their own bandwidth, with no SLA and no obligation to anyone. If both fail, the last good snapshot of the same place is served for up to five minutes, flagged `stale`, rather than an error — a 40-second-old aircraft beats a spinner.
 

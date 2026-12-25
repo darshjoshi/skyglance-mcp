@@ -58,8 +58,8 @@ verified exploitable against the original Swift implementation.
 0.11 km at 30s but a median 5.98 km at 240s. `coming_overhead` splits its output so the
 model cannot invent a countdown; don't "improve" this by extrapolating further.
 
-**adsb.lol allows 500 requests a day per IP without a key** (since late 2026), and caps a
-circle at 250 nm, so there is no worldwide snapshot any more: tools that count or rank work
+**adsb.lol allows 500 requests a day per IP without a key** (since late 2026), about ten a
+minute (measured, undocumented; `Quota` waits out a short 429), and caps a circle at 250 nm, so there is no worldwide snapshot any more: tools that count or rank work
 on an area and must name it. `feeds.Quota` tracks the allowance from response headers. A
 poll nobody is waiting for passes `background=True`, which leaves adsb.lol alone unless
 adsb.fi fails or the user's own key has room. Every request to api.adsb.lol goes through

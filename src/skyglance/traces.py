@@ -27,7 +27,7 @@ from typing import Any, Optional
 import httpx
 
 from .enrich import Unavailable
-from .feeds import USER_AGENT, Quota, get_adsb_lol
+from .feeds import MAX_PACE_WAIT_S, USER_AGENT, Quota, get_adsb_lol
 from .geometry import haversine_km
 
 log = logging.getLogger("skyglance.traces")
@@ -253,6 +253,16 @@ class TraceClient:
 
     async def fetch(self, hex_id: str, recent: bool = False) -> Optional[dict]:
         """The raw trace, None if adsb.lol has none, or raises Unavailable."""
+        await self.quota.sit_out_brief_block()
+        try:
+            return await self._fetch_once(hex_id, recent)
+        except Unavailable:
+            if not 0 < self.quota.blocked_for_s <= MAX_PACE_WAIT_S:
+                raise
+        await self.quota.sit_out_brief_block()
+        return await self._fetch_once(hex_id, recent)
+
+    async def _fetch_once(self, hex_id: str, recent: bool) -> Optional[dict]:
         if self.quota.blocked_for_s:
             raise Unavailable(self.quota.message())
         async with self._lock:
@@ -270,7 +280,7 @@ class TraceClient:
             self.quota.observe(response.status_code, response.headers)
             if response.status_code == 404:
                 return None
-            if self.quota.blocked_for_s:
+            if response.status_code == 429:
                 raise Unavailable(self.quota.message())
             if response.status_code != 200:
                 raise Unavailable(f"adsb.lol trace query failed: HTTP {response.status_code}")
