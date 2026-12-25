@@ -10,7 +10,7 @@ import re
 import httpx
 import pytest
 
-from skyglance import feeds
+from skyglance import feeds, interest
 from skyglance.enrich import is_valid_callsign, is_valid_hex, is_valid_registration
 from skyglance.feeds import Aircraft, FeedClient, coarsen, parse_aircraft
 
@@ -280,3 +280,134 @@ class TestGlobalQueryRateLimiting:
         assert result.aircraft == []
         assert result.error is None
         await client.aclose()
+
+    async def test_a_refused_question_does_not_silence_the_others(self):
+        """Regression: a few 403s for one endpoint opened the breaker for all of them."""
+        def handler(request):
+            refused = "/type/" in request.url.path
+            return httpx.Response(403 if refused else 200, json={"ac": []})
+        client = FeedClient(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        for _ in range(feeds.FAILURES_BEFORE_OPEN):
+            client._next_slot = dict.fromkeys(client._next_slot, 0.0)
+            assert (await client.global_query("type/A388")).error is not None
+        assert (await client.global_query("mil")).error is None
+        await client.aclose()
+
+
+class TestFallbackIsPerPlace:
+    @staticmethod
+    def _client():
+        state = {"status": 200}
+        client = FeedClient(httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda r: httpx.Response(state["status"], json={"ac": [
+                {"hex": "abc123", "lat": 40.7, "lon": -74.0}]}))))
+        return client, state
+
+    async def test_an_outage_never_answers_with_another_citys_aircraft(self):
+        """Regression: asked about London during an outage, it returned New York."""
+        client, state = self._client()
+        await client.snapshot(40.7, -74.0)
+        state["status"] = 503
+        london = await client.snapshot(51.47, -0.45)
+        assert london.aircraft == [] and london.error is not None
+        assert (await client.snapshot(40.7, -74.0)).stale is True
+        await client.aclose()
+
+    async def test_an_old_snapshot_is_not_served(self, monkeypatch):
+        client, state = self._client()
+        await client.snapshot(40.7, -74.0)
+        state["status"] = 503
+        monkeypatch.setattr(feeds, "MAX_STALE_AGE_S", -1)
+        assert (await client.snapshot(40.7, -74.0)).aircraft == []
+        await client.aclose()
+
+    async def test_places_remembered_are_bounded(self):
+        client, _ = self._client()
+        for i in range(feeds.MAX_REMEMBERED_PLACES + 5):
+            client._next_slot = dict.fromkeys(client._next_slot, 0.0)
+            await client.snapshot(float(i), 0.0)
+        assert len(client._last_good) == feeds.MAX_REMEMBERED_PLACES
+        await client.aclose()
+
+
+class TestAllowance:
+    """adsb.lol allows 500 requests a day without a key. The recorder polls 1,440 times."""
+
+    @staticmethod
+    def _client(lol_headers=None, lol_status=200, fi_status=200):
+        hosts: list[str] = []
+        keys: dict[str, set] = {}
+
+        def handler(request):
+            host = request.url.host
+            hosts.append(host)
+            keys.setdefault(host, set()).add(request.headers.get("x-api-key"))
+            if host == "api.adsb.lol":
+                return httpx.Response(lol_status, headers=lol_headers or {}, json={"ac": []})
+            return httpx.Response(fi_status, json={"ac": []})
+
+        client = FeedClient(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        client._next_slot = dict.fromkeys(client._next_slot, 0.0)
+        return client, hosts, keys
+
+    async def test_background_polls_leave_adsb_lol_alone(self):
+        client, hosts, _ = self._client()
+        snap = await client.snapshot(40.7, -74.0, background=True)
+        assert hosts == ["opendata.adsb.fi"]
+        assert snap.degraded is False
+        await client.aclose()
+
+    async def test_background_polls_fall_back_to_it(self):
+        client, hosts, _ = self._client(fi_status=503)
+        snap = await client.snapshot(40.7, -74.0, background=True)
+        assert hosts == ["opendata.adsb.fi", "api.adsb.lol"]
+        assert snap.error is None and snap.degraded is True
+        await client.aclose()
+
+    async def test_a_person_asking_gets_both(self):
+        client, hosts, _ = self._client()
+        await client.snapshot(40.7, -74.0)
+        assert sorted(hosts) == ["api.adsb.lol", "opendata.adsb.fi"]
+        await client.aclose()
+
+    @pytest.mark.parametrize("per_day,joins", [(7200, True), (1000, False)])
+    async def test_a_roomy_key_joins_background_polls(self, monkeypatch, per_day, joins):
+        monkeypatch.setenv(feeds.ADSB_LOL_KEY_VARIABLE, "k")
+        client, hosts, _ = self._client({
+            "x-ratelimit-limit": f"{per_day}, {per_day};w=86400",
+            "x-ratelimit-remaining": str(per_day - 1), "x-ratelimit-reset": "86400"})
+        await client.snapshot(40.7, -74.0, background=True)  # finds out what it allows
+        hosts.clear()
+        await client.snapshot(40.7, -74.0, background=True)
+        assert ("api.adsb.lol" in hosts) is joins
+        await client.aclose()
+
+    async def test_used_up_allowance_is_explained_and_respected(self):
+        client, hosts, _ = self._client({"retry-after": "7200"}, lol_status=429)
+        first = await client.global_query("mil")
+        assert "allowance is used up" in first.error and "2 h" in first.error
+        await client.global_query("mil")
+        snap = await client.snapshot(40.7, -74.0)
+        assert hosts.count("api.adsb.lol") == 1, "asked again after being told to wait"
+        assert snap.degraded is True and snap.error is None
+        await client.aclose()
+
+    async def test_key_goes_to_adsb_lol_and_nowhere_else(self, monkeypatch):
+        monkeypatch.setenv(feeds.ADSB_LOL_KEY_VARIABLE, " secret ")
+        client, _, keys = self._client()
+        await client.snapshot(40.7, -74.0)
+        assert keys == {"api.adsb.lol": {"secret"}, "opendata.adsb.fi": {None}}
+        await client.aclose()
+
+    @pytest.mark.parametrize("value", ["", "  ", "${user_config.adsb_lol_key}", "a\nb"])
+    def test_unset_or_unusable_key_is_ignored(self, monkeypatch, value):
+        monkeypatch.setenv(feeds.ADSB_LOL_KEY_VARIABLE, value)
+        assert feeds.adsb_lol_headers() == {}
+
+
+def test_unknown_altitude_is_not_low():
+    """Regression: a cruising jet with no altitude scored as large and low."""
+    scored = dict(type_code="B77W", category="A5", slant_km=5.0,
+                  is_military=False, has_emergency=False)
+    assert interest.score(altitude_ft=2000.0, **scored) is not None
+    assert interest.score(altitude_ft=None, **scored) is None

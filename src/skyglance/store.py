@@ -26,6 +26,10 @@ log = logging.getLogger("skyglance.store")
 #: An aircraft absent from this many consecutive polls has left; its pass closes.
 MISSED_POLLS_TO_CLOSE = 2
 
+#: How long "no record of that" is believed. Databases gain aircraft, and versions before
+#: 0.3 stored outages as misses, so this is also what clears those out.
+MISS_LIFETIME_S = 7 * 86400.0
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS aircraft (
     hex           TEXT PRIMARY KEY,
@@ -111,9 +115,14 @@ class Store:
         never having looked, or unknown aircraft are retried forever.
         """
         row = self._db.execute(
-            "SELECT payload FROM enrichment WHERE kind=? AND key=?", (kind, key)
+            "SELECT payload, fetched_at FROM enrichment WHERE kind=? AND key=?", (kind, key)
         ).fetchone()
-        return json.loads(row["payload"]) if row else None
+        if row is None:
+            return None
+        payload = json.loads(row["payload"])
+        if not payload and time.time() - row["fetched_at"] > MISS_LIFETIME_S:
+            return None
+        return payload
 
     def put_enrichment(self, kind: str, key: str, payload: dict) -> None:
         self._db.execute(

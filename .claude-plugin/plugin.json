@@ -2,7 +2,7 @@
   "name": "skyglance-spotter",
   "displayName": "SkyGlance Spotter",
   "description": "Ask Claude what's flying above you: live aircraft with where to look in the sky, aircraft identity, routes, photos, viewing conditions, and an optional local history of everything that's passed over. Free public ADS-B data, no API keys.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": {
     "name": "Darsh Joshi",
     "email": "contact@darshjoshi.com",
@@ -32,6 +32,12 @@
       "title": "Record sighting history",
       "description": "Off by default. When on (and a home location is set), SkyGlance checks your sky about once a minute while Claude is running and keeps a local history of passing aircraft on this computer. Nothing is uploaded.",
       "default": false
+    },
+    "adsb_lol_key": {
+      "type": "string",
+      "title": "adsb.lol API key",
+      "description": "Optional. Everything works without one, up to about 500 lookups a day. A free key from adsb.lol raises that. It is only ever sent to api.adsb.lol.",
+      "sensitive": true
     }
   }
 }

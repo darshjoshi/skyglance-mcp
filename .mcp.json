@@ -15,6 +15,7 @@
         "SKYGLANCE_HOME_LAT": "${user_config.home_lat}",
         "SKYGLANCE_HOME_LON": "${user_config.home_lon}",
         "SKYGLANCE_POLL": "${user_config.record_history}",
+        "SKYGLANCE_ADSB_LOL_KEY": "${user_config.adsb_lol_key}",
         "SKYGLANCE_HOME_DIR": "${CLAUDE_PLUGIN_DATA}"
       }
     }

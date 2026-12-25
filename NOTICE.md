@@ -8,8 +8,8 @@ repackage it, or build on it, they come with you.
 
 | Source | Terms |
 |---|---|
-| [adsb.lol](https://www.adsb.lol) | **[ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)** — attribution required |
-| [adsb.fi](https://adsb.fi) | Open data |
+| [adsb.lol](https://www.adsb.lol) | **[ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)** — attribution required. 500 requests a day without a key; [commercial use needs sponsorship](https://www.adsb.lol/sponsor) |
+| [adsb.fi](https://adsb.fi) | **Personal, non-commercial use only**, with a link back to adsb.fi |
 | [adsbdb.com](https://www.adsbdb.com) | Free, attribution appreciated |
 | [hexdb.io](https://hexdb.io) | Free |
 | [planespotters.net](https://www.planespotters.net) | Descriptive User-Agent required, **photographer credit required** |
@@ -34,7 +34,8 @@ repackage it, or build on it, they come with you.
   for their own bandwidth. Requests are spaced to at least the published per-source
   minimum, a source that fails three times in a row is left alone for 30 seconds, and
   background polling defaults to once a minute with a lock that stops several Claude
-  sessions from multiplying the load.
+  sessions from multiplying the load. Background polls leave adsb.lol's daily allowance
+  alone unless adsb.fi fails or your own key has room to spare.
 
 ## Not for operational use
 

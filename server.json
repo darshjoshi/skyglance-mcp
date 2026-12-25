@@ -8,12 +8,12 @@
     "url": "https://github.com/darshjoshi/skyglance-mcp",
     "source": "github"
   },
-  "version": "0.2.1",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "skyglance",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "transport": {
         "type": "stdio"
       },
@@ -32,6 +32,12 @@
           "name": "SKYGLANCE_POLL",
           "description": "Set to 0 to disable background history recording.",
           "isRequired": false
+        },
+        {
+          "name": "SKYGLANCE_ADSB_LOL_KEY",
+          "description": "Your own adsb.lol API key. Raises the 500 lookups a day it allows without one.",
+          "isRequired": false,
+          "isSecret": true
         }
       ]
     }

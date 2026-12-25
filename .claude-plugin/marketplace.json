@@ -11,7 +11,7 @@
       "name": "skyglance",
       "source": "./plugins/skyglance",
       "description": "Ask Claude what's flying above you. Live ADS-B positions with where to look in the sky, aircraft identity, routes, photographs, and a local history of everything that's passed over.",
-      "version": "0.2.1",
+      "version": "0.3.0",
       "author": {
         "name": "Darsh Joshi"
       },
@@ -29,7 +29,7 @@
       "name": "skyglance-spotter",
       "source": "./",
       "description": "The Claude directory edition: 22 read-only tools and the sky skill, home location and opt-in history set in the plugin's settings.",
-      "version": "0.3.0",
+      "version": "0.4.0",
       "author": {
         "name": "Darsh Joshi"
       },

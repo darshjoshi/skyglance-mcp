@@ -4,7 +4,7 @@
       "command": "uvx",
       "args": [
         "--from",
-        "skyglance==0.2.1",
+        "skyglance==0.3.0",
         "skyglance"
       ]
     }

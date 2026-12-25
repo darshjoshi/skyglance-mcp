@@ -1,9 +1,11 @@
 """Trace reduction. The danger here is size: a raw trace is ~2,600 points and 450 KB,
 which would swamp a context window, so segmentation and downsampling are the product."""
 
+import httpx
 import pytest
 
 from skyglance import traces
+from skyglance.enrich import Unavailable
 from skyglance.traces import summarise, trace_url
 
 
@@ -22,17 +24,16 @@ GROUND = lambda t, lat=40.0: [t, lat, -74.0, "ground", 0.0, 0.0, 0, None]  # noq
 
 
 class TestUrl:
-    def test_shards_by_last_two_hex_characters(self):
-        assert trace_url("a689b8") == \
-            "https://globe.adsb.lol/data/traces/b8/trace_full_a689b8.json"
+    def test_uses_the_documented_endpoint(self):
+        assert trace_url("a689b8") == "https://api.adsb.lol/1/trace/full/a689b8"
 
     def test_recent_variant(self):
-        assert "trace_recent_" in trace_url("a689b8", recent=True)
+        assert trace_url("a689b8", recent=True) == \
+            "https://api.adsb.lol/1/trace/recent/a689b8"
 
     def test_tisb_tilde_prefix_stripped(self):
         """adsb.lol prefixes TIS-B targets with ~, which is not part of the path."""
-        assert trace_url("~abc123") == \
-            "https://globe.adsb.lol/data/traces/23/trace_full_abc123.json"
+        assert trace_url("~abc123") == "https://api.adsb.lol/1/trace/full/abc123"
 
 
 class TestSegmentation:
@@ -45,8 +46,8 @@ class TestSegmentation:
         points = _leg(0, 30) + [GROUND(2000), GROUND(2100)] + _leg(3000, 30)
         assert summarise(_trace(points))["legs_found"] == 2
 
-    def test_coverage_gap_splits_legs(self):
-        """A long silence is lost reception, and must not be drawn as a straight leg."""
+    def test_silence_without_covering_ground_is_a_landing(self):
+        """Back where it vanished an hour later: it landed, whatever the receivers heard."""
         points = _leg(0, 30) + _leg(0 + 30 * 60 + traces.COVERAGE_GAP_S + 60, 30)
         assert summarise(_trace(points))["legs_found"] == 2
 
@@ -55,10 +56,31 @@ class TestSegmentation:
         assert summarise(_trace(points))["legs_found"] == 1
 
     def test_taxiing_does_not_end_a_leg_but_parking_does(self):
-        taxiing = [[2000, 40.0, -74.0, "ground", 15.0, 0.0, 0, None]]
+        taxiing = [[1900 + i * 200, 40.0, -74.0, "ground", 15.0, 0.0, 0, None]
+                   for i in range(6)]
         parked = [GROUND(2000), GROUND(2100)]
         assert summarise(_trace(_leg(0, 30) + taxiing + _leg(3000, 30)))["legs_found"] == 1
         assert summarise(_trace(_leg(0, 30) + parked + _leg(3000, 30)))["legs_found"] == 2
+
+    def test_ocean_crossing_is_one_flight(self):
+        """Regression: three silent hours over the Atlantic came back as two flights."""
+        silent = 3 * 3600
+        there = 40.0 + 29 * 0.05 + 450 * 1.852 * 3 / 111.2
+        points = _leg(0, 30) + _leg(29 * 60 + silent, 30, lat0=there)
+        points[29][4] = points[30][4] = None  # seen in real traces, on either side of a gap
+        result = summarise(_trace(points))
+        assert result["legs_found"] == 1
+        assert [g["minutes"] for g in result["legs"][0]["coverage_gaps"]] == [180]
+
+    def test_turnaround_without_ground_reception_is_two_flights(self):
+        """Regression: a 25-minute stop at a field with no receivers read as one flight."""
+        points = (_leg(0, 30, alt=2000)
+                  + _leg(29 * 60 + 25 * 60, 30, alt=2000, lat0=40.0 + 29 * 0.05))
+        assert summarise(_trace(points))["legs_found"] == 2
+
+    def test_quiet_spell_at_cruise_is_not_a_landing(self):
+        points = _leg(0, 30) + _leg(29 * 60 + 20 * 60, 30, lat0=40.0 + 29 * 0.05)
+        assert summarise(_trace(points))["legs_found"] == 1
 
     def test_stray_points_are_not_a_leg(self):
         """Two blips of reception noise is not a flight."""
@@ -126,3 +148,31 @@ class TestMalformedInput:
                   for i in range(10)]
         result = summarise(_trace(points))
         assert result["legs"][0]["max_altitude_ft"] is None
+
+
+class TestFetch:
+    @staticmethod
+    def _client(status, **kw):
+        return traces.TraceClient(httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda r: httpx.Response(status, **kw))))
+
+    async def test_no_trace_is_none(self):
+        assert await self._client(404).fetch("a689b8") is None
+
+    async def test_mislabelled_error_page_is_still_no_trace(self):
+        """Regression: adsb.lol labels its plain-text 404 page as gzip."""
+        class Page(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"<html>not found</html>"
+        client = self._client(404, headers={"content-encoding": "gzip"}, stream=Page())
+        assert await client.fetch("a689b8") is None
+
+    async def test_outage_is_not_reported_as_no_trace(self):
+        with pytest.raises(Unavailable):
+            await self._client(503).fetch("a689b8")
+
+    async def test_used_up_allowance_says_so_and_stops_asking(self):
+        client = self._client(429, headers={"retry-after": "3600"})
+        for _ in range(2):
+            with pytest.raises(Unavailable, match="allowance is used up"):
+                await client.fetch("a689b8")

@@ -11,6 +11,10 @@ skyglance-mac repo. The four decisions that matter, all inherited from that work
 3. Reserve a rate slot and wait, don't skip. Rate limits are per-source and global, so
    skipping starves a second concurrent query instead of merely delaying it.
 4. Stale data beats an error. A 40-second-old aircraft is more useful than a spinner.
+   Only for the place that was asked about, and only for a few minutes.
+5. Spend adsb.lol's daily allowance on people, not on the background recorder. Without a
+   key it is 500 requests a day per IP address, which a one-a-minute poll burns in eight
+   hours. See Quota and FeedClient._is_standby.
 
 OpenSky is deliberately absent, as is airplanes.live since it closed its API. It contributes real coverage but its licence requires a
 written agreement for operational use, and this package is redistributed.
@@ -20,20 +24,128 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import httpx
 
 log = logging.getLogger("skyglance.feeds")
 
-USER_AGENT = "skyglance-mcp/0.2 (+https://github.com/darshjoshi/skyglance-mcp)"
+USER_AGENT = "skyglance-mcp/0.3 (+https://github.com/darshjoshi/skyglance-mcp)"
 
 FAILURES_BEFORE_OPEN = 3
 BREAKER_COOLDOWN_S = 30.0
 MAX_QUEUE_WAIT_S = 4.0
 REQUEST_TIMEOUT_S = 8.0
+
+#: Oldest snapshot worth serving when every source fails. Past this the aircraft have
+#: crossed the circle and left it.
+MAX_STALE_AGE_S = 300.0
+#: How many places to remember a last good snapshot for.
+MAX_REMEMBERED_PLACES = 16
+
+#: adsb.lol's published keyless allowance, assumed until its headers say otherwise.
+KEYLESS_REQUESTS_PER_DAY = 500
+DAY_S = 86400.0
+#: Background polling may spend at most this share of what is left of the allowance.
+BACKGROUND_SHARE = 0.5
+#: If that share works out at less than one request per this many seconds, adsb.lol sits
+#: out background polls and is asked only when nothing else answered. Dropping in every
+#: few minutes instead would record aircraft that only adsb.lol hears as brief passes.
+BACKGROUND_MAX_SPACING_S = 60.0
+
+ADSB_LOL_KEY_VARIABLE = "SKYGLANCE_ADSB_LOL_KEY"
+
+#: Our mistake rather than the service being unwell, so not a reason to stop asking it
+#: other questions.
+_REQUEST_ERRORS = frozenset({400, 403, 404, 422})
+
+
+def adsb_lol_headers() -> dict[str, str]:
+    """The user's own adsb.lol key, if they set one. Only ever sent to api.adsb.lol."""
+    key = os.environ.get(ADSB_LOL_KEY_VARIABLE, "").strip()
+    if not key or key.startswith("${") or not (key.isascii() and key.isprintable()):
+        return {}
+    return {"x-api-key": key}
+
+
+async def get_adsb_lol(client: httpx.AsyncClient, url: str) -> httpx.Response:
+    """GET from api.adsb.lol, reading the body only when there is an answer in it.
+
+    Its error pages claim to be gzipped and are not, so reading one raises a decoding
+    error, which turned every plain "404, no such trace" into an apparent outage.
+    """
+    response = await client.send(
+        client.build_request("GET", url, headers=adsb_lol_headers()), stream=True)
+    try:
+        if response.status_code == 200:
+            await response.aread()
+    finally:
+        await response.aclose()
+    return response
+
+
+def _number(value: Optional[str]) -> Optional[float]:
+    try:
+        number = float((value or "").split(",")[0])
+    except ValueError:
+        return None
+    return number if 0 <= number < float("inf") else None
+
+
+class Quota:
+    """adsb.lol's daily allowance, as its own response headers report it.
+
+    Shared by everything that calls api.adsb.lol. The allowance is per IP address (or per
+    key), so the Mac app or another session may be spending it too; trusting the reported
+    remainder rather than counting our own requests keeps that honest.
+    """
+
+    def __init__(self) -> None:
+        self.limit: float = KEYLESS_REQUESTS_PER_DAY
+        self.remaining: float = KEYLESS_REQUESTS_PER_DAY
+        self.reported = False
+        self._reset_at = time.monotonic() + DAY_S
+        self._blocked_until = 0.0
+
+    def observe(self, status: int, headers: Mapping[str, str]) -> None:
+        now = time.monotonic()
+        limit = _number(headers.get("x-ratelimit-limit"))
+        remaining = _number(headers.get("x-ratelimit-remaining"))
+        reset = _number(headers.get("x-ratelimit-reset"))
+        if limit is not None and remaining is not None:
+            self.limit, self.remaining, self.reported = limit, remaining, True
+            if reset is not None:
+                self._reset_at = now + reset
+        if status == 429:
+            wait = _number(headers.get("retry-after"))
+            if wait is None:
+                wait = reset if reset is not None else BREAKER_COOLDOWN_S
+            self._blocked_until = now + min(wait, DAY_S)
+
+    @property
+    def blocked_for_s(self) -> float:
+        """Seconds until adsb.lol will answer again; 0 when it will answer now."""
+        return max(0.0, self._blocked_until - time.monotonic())
+
+    @property
+    def resets_in_s(self) -> float:
+        return max(0.0, self._reset_at - time.monotonic())
+
+    def background_spacing_s(self) -> float:
+        """Seconds between background requests that stay inside BACKGROUND_SHARE."""
+        if self.resets_in_s == 0:  # the window rolled over; the last count is history
+            return DAY_S / max(1.0, self.limit * BACKGROUND_SHARE)
+        return self.resets_in_s / max(1.0, self.remaining * BACKGROUND_SHARE)
+
+    def message(self) -> str:
+        minutes = max(1, round(self.blocked_for_s / 60))
+        wait = f"{minutes} min" if minutes < 90 else f"{minutes / 60:.0f} h"
+        hint = ("" if adsb_lol_headers() else
+                f" A free key from adsb.lol, set as {ADSB_LOL_KEY_VARIABLE}, raises it.")
+        return f"adsb.lol's request allowance is used up; it resets in about {wait}.{hint}"
 
 
 def coarsen(value: float) -> float:
@@ -63,7 +175,7 @@ def _adsb_lol(lat: float, lon: float, radius: int) -> str:
 
 
 def _adsb_fi(lat: float, lon: float, radius: int) -> str:
-    return (f"https://opendata.adsb.fi/api/v2/lat/{coarsen(lat)}"
+    return (f"https://opendata.adsb.fi/api/v3/lat/{coarsen(lat)}"
             f"/lon/{coarsen(lon)}/dist/{radius}")
 
 
@@ -212,7 +324,8 @@ class FeedClient:
         self._health = {s.name: SourceHealth() for s in SOURCES}
         self._next_slot: dict[str, float] = {}
         self._slot_lock = asyncio.Lock()
-        self._last_good: Optional[Snapshot] = None
+        self.quota = Quota()
+        self._last_good: dict[tuple[float, float, int], Snapshot] = {}
 
     async def aclose(self) -> None:
         await self._client.aclose()
@@ -220,15 +333,34 @@ class FeedClient:
     def health_report(self) -> dict[str, SourceHealth]:
         return dict(self._health)
 
-    async def snapshot(self, lat: float, lon: float, radius_nm: int = 60) -> Snapshot:
+    def _is_standby(self, source: FeedSource) -> bool:
+        """Whether a background poll should leave this source alone unless it has to."""
+        if adsb_lol_headers() and not self.quota.reported:
+            return False  # ask once to learn what this key allows
+        return (source.name == "adsb.lol"
+                and self.quota.background_spacing_s() > BACKGROUND_MAX_SPACING_S)
+
+    async def snapshot(self, lat: float, lon: float, radius_nm: int = 60,
+                       background: bool = False) -> Snapshot:
+        """Everything in a circle. `background` marks a poll nobody is waiting for."""
+        standby = [s for s in SOURCES if background and self._is_standby(s)]
+        asked = [s for s in SOURCES if s not in standby]
         results = await asyncio.gather(
-            *(self._fetch(s, lat, lon, radius_nm) for s in SOURCES)
+            *(self._fetch(s, lat, lon, radius_nm) for s in asked)
         )
         collected = [r for r in results if r is not None]
+        if not collected and standby:
+            asked = list(SOURCES)
+            results = await asyncio.gather(
+                *(self._fetch(s, lat, lon, radius_nm) for s in standby))
+            collected = [r for r in results if r is not None]
 
+        # Keyed by place: during an outage, a question about London must never be
+        # answered with the aircraft last seen over New York.
+        place = (coarsen(lat), coarsen(lon), radius_nm)
         if not collected:
-            if self._last_good is not None:
-                prior = self._last_good
+            prior = self._last_good.get(place)
+            if prior is not None and time.time() - prior.captured_at <= MAX_STALE_AGE_S:
                 return Snapshot(prior.aircraft, prior.captured_at,
                                 prior.contributing_sources, degraded=True, stale=True)
             # count 0 with no error is indistinguishable from "empty sky" — a real bug
@@ -241,10 +373,13 @@ class FeedClient:
             aircraft=merged,
             captured_at=time.time(),
             contributing_sources=sorted(name for name, _ in collected),
-            degraded=len(collected) < 2,
+            degraded=len(collected) < len(asked),
             stale=False,
         )
-        self._last_good = snap
+        self._last_good.pop(place, None)
+        self._last_good[place] = snap
+        while len(self._last_good) > MAX_REMEMBERED_PLACES:
+            self._last_good.pop(next(iter(self._last_good)))
         return snap
 
     @staticmethod
@@ -298,17 +433,28 @@ class FeedClient:
                      radius: int) -> Optional[tuple[str, list[Aircraft]]]:
         if self._health[source.name].circuit_open:
             return None
+        if source.name == "adsb.lol" and self.quota.blocked_for_s:
+            return None
         if not await self._reserve_slot(source.name, source.minimum_interval):
             return None
         return await self._get_aircraft(source.name, source.build_url(lat, lon, radius))
 
-    async def _get_aircraft(self, source_name: str,
-                            url: str) -> Optional[tuple[str, list[Aircraft]]]:
+    async def _get_aircraft(self, source_name: str, url: str, *,
+                            request_errors_trip_breaker: bool = True,
+                            ) -> Optional[tuple[str, list[Aircraft]]]:
         state = self._health[source_name]
         started = time.monotonic()
+        is_lol = source_name == "adsb.lol"
+        status: Optional[int] = None
         try:
-            response = await self._client.get(url)
-            if response.status_code != 200:
+            response = await (get_adsb_lol(self._client, url) if is_lol
+                              else self._client.get(url))
+            status = response.status_code
+            if is_lol:
+                self.quota.observe(status, response.headers)
+            if status == 401 and is_lol and adsb_lol_headers():
+                raise RuntimeError(f"adsb.lol rejected the key in {ADSB_LOL_KEY_VARIABLE}")
+            if status != 200:
                 raise RuntimeError(f"HTTP {response.status_code}")
             # Under burst these services can return an HTML error page with a 200, so a
             # decode failure here is a normal, expected outcome rather than a surprise.
@@ -322,7 +468,8 @@ class FeedClient:
             return source_name, parsed
         except Exception as exc:  # noqa: BLE001 — any failure is just an unhealthy source
             state.failures += 1
-            state.consecutive_failures += 1
+            if request_errors_trip_breaker or status not in _REQUEST_ERRORS:
+                state.consecutive_failures += 1
             state.last_error = f"{type(exc).__name__}: {exc}"
             state.last_latency = time.monotonic() - started
             if state.consecutive_failures >= FAILURES_BEFORE_OPEN:
@@ -345,14 +492,19 @@ class FeedClient:
 
         `path` must be built from validated identifiers only — see enrich.is_well_formed.
         """
+        if self.quota.blocked_for_s:
+            return GlobalResult([], self.quota.message())
         if self._health["adsb.lol"].circuit_open:
             return GlobalResult([], "adsb.lol is rate-limiting or failing; "
                                     "backing off for up to 30 seconds")
         if not await self._reserve_slot("adsb.lol", GLOBAL_MIN_INTERVAL_S):
             return GlobalResult([], "too many queries queued for adsb.lol; try again "
                                     "in a moment")
-        result = await self._get_aircraft("adsb.lol", f"{GLOBAL_BASE}/{path}")
+        result = await self._get_aircraft("adsb.lol", f"{GLOBAL_BASE}/{path}",
+                                          request_errors_trip_breaker=False)
         if result is None:
+            if self.quota.blocked_for_s:
+                return GlobalResult([], self.quota.message())
             state = self._health["adsb.lol"]
             return GlobalResult([], f"adsb.lol query failed: {state.last_error}")
         return GlobalResult(result[1], None)
