@@ -1,0 +1,15 @@
+{
+  "name": "skyglance-guide",
+  "displayName": "SkyGlance Guide",
+  "description": "Teaches Claude to answer questions about the aircraft above you: where to look, what a plane is, and what the data can't tell you. Skill only. For live data, set up the free SkyGlance server separately.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Darsh Joshi",
+    "email": "contact@darshjoshi.com",
+    "url": "https://github.com/darshjoshi"
+  },
+  "homepage": "https://github.com/darshjoshi/skyglance-mcp",
+  "repository": "https://github.com/darshjoshi/skyglance-mcp",
+  "license": "MIT",
+  "keywords": ["aviation", "adsb", "flight-tracking", "planespotting", "aircraft"]
+}

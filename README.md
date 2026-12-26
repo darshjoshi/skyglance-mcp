@@ -44,7 +44,7 @@ Ships the server together with the `sky` skill, which teaches Claude how to read
 
 ### SkyGlance Spotter: the Claude directory edition
 
-The repository root is also a plugin, **SkyGlance Spotter** (`skyglance-spotter`), built for Anthropic's Claude plugin directory. It runs the same server from this repository's source and differs in four ways:
+The repository root is also a plugin, **SkyGlance Spotter** (`skyglance-spotter`), built to the Claude plugin directory's content rules. The directory accepts plugins that run a server on your computer only from Verified organizations, so install it from this repository. It runs the same server from this repository's source and differs in four ways:
 
 - **Two tools are left out.** `military_aircraft` and `privacy_blocked_aircraft` aren't included, and `search_aircraft` has no military filter. Those features exist to follow aircraft whose operators or owners would rather not be followed.
 - **History is opt-in.** Sighting history is recorded only after you switch on **Record sighting history** in the plugin's settings.
@@ -57,6 +57,10 @@ The repository root is also a plugin, **SkyGlance Spotter** (`skyglance-spotter`
 ```
 
 It needs [uv](https://docs.astral.sh/uv/getting-started/installation/). On first start, `uv run --locked` installs the exact dependency versions in `uv.lock` (the MCP SDK, httpx and their dependencies) from PyPI, which takes a few seconds. SkyGlance Spotter works in Claude Code and Cowork. It runs locally, so it isn't available in claude.ai chat.
+
+### SkyGlance Guide: the skill on its own
+
+[`plugins/skyglance-guide`](plugins/skyglance-guide) is the `sky` skill without a server, for the Claude plugin directory. If you install it, add the server with the [Quick Start](#quick-start) command. The two plugins above already include the skill, so you don't need it with them.
 
 ---
 

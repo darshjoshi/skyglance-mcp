@@ -164,3 +164,16 @@ reads that once at import:
 - On release, raise `version` in `.claude-plugin/plugin.json` and the matching
   `skyglance-spotter` entry in `marketplace.json` (the test checks they agree), and re-run
   `uv lock` if dependencies changed.
+
+## What Goes to the Claude Directory (SkyGlance Guide)
+
+On 2026-12-25 the directory refused SkyGlance Spotter. It takes servers that run on the
+user's computer, and scripts or programs of any kind, only from Verified organizations, and
+there is no application for that status. Changing the launcher or the lockfile does not help.
+
+So the plugin to submit is `plugins/skyglance-guide`: the `sky` skill alone, linking to the
+README for the server. Submit that folder, not the repo root. Keep it to Markdown, text,
+JSON and PNG files, with no install commands, credentials or server config;
+`TestGuideIsAcceptedFromAnyone` checks this. Its skill is a third copy, so a tool added to
+the directory edition goes in its table too. Raise `version` in its `plugin.json` with each
+change. It isn't in `marketplace.json`, because the other two plugins include the skill.
