@@ -16,6 +16,7 @@ import pytest
 from skyglance import server
 
 REPO = Path(__file__).resolve().parent.parent
+GUIDE = REPO / "plugins/skyglance-guide"
 
 
 async def _tool_names() -> set[str]:
@@ -83,6 +84,14 @@ class TestToolInventory:
         claims = [int(n) for n in re.findall(r"(\d+)\s+(?:MCP\s+)?tools", skill)]
         assert claims and all(c == len(names) for c in claims), \
             f"spotter skill claims {claims} tools; the directory edition has {len(names)}"
+
+    def test_guide_skill_routes_exactly_the_directory_tools(self):
+        """The guide has no server of its own, so nothing else would notice it drift."""
+        skill = (GUIDE / "skills/sky/SKILL.md").read_text()
+        table = skill.split("## Which tool answers what")[1].split("\n## ")[0]
+        assert set(re.findall(r"`([a-z_]+)`", table)) == set(_tools_in_edition("directory"))
+        for left_out in TestDirectoryEdition.LEFT_OUT:
+            assert left_out not in skill, f"guide skill mentions {left_out}"
 
 class TestLocationResolution:
     def test_explicit_coordinates_win(self, monkeypatch):
@@ -315,3 +324,35 @@ class TestDirectorySubmissionRules:
         """Warning: CLAUDE.md at a plugin root isn't loaded; .claude/CLAUDE.md still is, locally."""
         assert not (REPO / "CLAUDE.md").exists()
         assert (REPO / ".claude/CLAUDE.md").exists()
+
+
+class TestGuideIsAcceptedFromAnyone:
+    """plugins/skyglance-guide is the plugin submitted to the Claude directory.
+
+    On 2026-12-25 the directory refused the spotter plugin: servers that run on the
+    user's computer, scripts and programs are accepted only from Verified organizations.
+    """
+
+    ALLOWED = {".md", ".txt", ".json", ".png"}
+
+    def _files(self):
+        return [p for p in GUIDE.rglob("*") if p.is_file()]
+
+    def test_only_accepted_file_types(self):
+        offenders = [str(p.relative_to(GUIDE)) for p in self._files()
+                     if p.suffix not in self.ALLOWED or p.is_symlink()]
+        assert not offenders, f"the directory refuses: {offenders}"
+
+    def test_nothing_runs_on_the_users_computer(self):
+        manifest = json.loads((GUIDE / ".claude-plugin/plugin.json").read_text())
+        for part in ("mcpServers", "hooks", "lspServers", "userConfig"):
+            assert part not in manifest
+        assert not (GUIDE / ".mcp.json").exists()
+        assert not (GUIDE / "hooks").exists()
+
+    def test_no_install_commands_or_credentials(self):
+        """The directory reads these in docs too: link to the setup guide instead."""
+        pattern = re.compile(r"\b(uvx|npx|curl|wget|pip install|claude mcp add)\b|_KEY\b|\$\{?[A-Z]")
+        offenders = [str(p.relative_to(GUIDE)) for p in self._files()
+                     if p.suffix != ".png" and pattern.search(p.read_text())]
+        assert not offenders, f"install command or credential in: {offenders}"
